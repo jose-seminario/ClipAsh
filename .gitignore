@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.mp4
+*.mp4.tmp
+*.log
+encoder_profile.json
+config.toml

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check ffmpeg and ffprobe availability
+        shell: pwsh
+        run: |
+          $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          if ($ffmpeg) {
+            Write-Host "ffmpeg found at: $($ffmpeg.Source)"
+            ffmpeg -version | Select-Object -First 3
+          } else {
+            Write-Host "::warning::ffmpeg is not pre-installed on this windows-latest runner"
+          }
+
+          $ffprobe = Get-Command ffprobe -ErrorAction SilentlyContinue
+          if ($ffprobe) {
+            Write-Host "ffprobe found at: $($ffprobe.Source)"
+            ffprobe -version | Select-Object -First 3
+          } else {
+            Write-Host "::warning::ffprobe is not pre-installed on this windows-latest runner"
+          }
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --verbose
+
+      - name: Build release
+        run: cargo build --release --verbose
