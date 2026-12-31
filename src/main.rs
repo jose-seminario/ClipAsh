@@ -64,6 +64,7 @@ fn main() -> Result<()> {
     let hotkey_spec = cfg.hotkey_spec().expect("validated hotkey");
     let output_dir = resolve_output_dir(&cfg.output_dir);
 
+    let running_for_workers = Arc::clone(&running);
     let handles = run_tray_loop(tray_tx, move |notifier| {
         // Keep `HotkeyHandle` alive by returning it into `main()` so Drop only runs on exit.
         let err_notifier = notifier.clone();
@@ -82,7 +83,7 @@ fn main() -> Result<()> {
         // Start capture + encode + audio pipeline thread.
         let pipe_cfg = cfg.clone();
         let pipe_ring = Arc::clone(&ring);
-        let pipe_running = Arc::clone(&running);
+        let pipe_running = Arc::clone(&running_for_workers);
         let pipe_paused = Arc::clone(&paused);
         let pipe_notifier = notifier.clone();
         let pipe_thread = thread::Builder::new()
@@ -100,7 +101,7 @@ fn main() -> Result<()> {
             .expect("spawn capture thread");
 
         // Coordinator thread handling hotkey & tray menu commands.
-        let coord_running = Arc::clone(&running);
+        let coord_running = Arc::clone(&running_for_workers);
         let coord_paused = Arc::clone(&paused);
         let coord_ring = Arc::clone(&ring);
         let coord_last_save = Arc::clone(&last_save_at);
@@ -177,16 +178,20 @@ fn main() -> Result<()> {
     });
 
     running.store(false, Ordering::Release);
-    if let Ok((hotkey_handle, coord_thread, pipe_thread, mux_thread)) = handles {
-        drop(hotkey_handle);
-        let _ = coord_thread.join();
-        let _ = pipe_thread.join();
-        let _ = mux_thread.join();
-    }
+    let res = match handles {
+        Ok((hotkey_handle, coord_thread, pipe_thread, mux_thread)) => {
+            drop(hotkey_handle);
+            let _ = coord_thread.join();
+            let _ = pipe_thread.join();
+            let _ = mux_thread.join();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    };
     unsafe {
         let _ = CloseHandle(mutex);
     }
-    handles.map(|_| ())
+    res
 }
 
 fn capture_pipeline_loop(

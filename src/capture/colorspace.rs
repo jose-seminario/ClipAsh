@@ -146,7 +146,7 @@ impl GpuColorConverter {
         }
         let in_view = in_view_opt.expect("CreateVideoProcessorInputView returned None");
 
-        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             OutputIndex: 0,
             InputFrameOrField: 0,
@@ -158,15 +158,15 @@ impl GpuColorConverter {
             ppPastSurfacesRight: std::ptr::null_mut(),
             pInputSurfaceRight: ManuallyDrop::new(None),
             ppFutureSurfacesRight: std::ptr::null_mut(),
-        };
+        }];
 
         let blt_res = unsafe {
             self.video_context
-                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &[stream])
+                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams)
         };
         // Release the single COM reference held inside `ManuallyDrop` (fixes 60/s GPU view leak).
         unsafe {
-            let _ = ManuallyDrop::take(&mut stream.pInputSurface);
+            let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
         }
         blt_res?;
         Ok(self.nv12_texture.clone())

@@ -220,11 +220,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
 fn copy_utf16_fixed(dst: &mut [u16], src: &str) {
     dst.fill(0);
-    for (slot, unit) in dst
-        .iter_mut()
-        .take(dst.len().saturating_sub(1))
-        .zip(src.encode_utf16())
-    {
+    let max_chars = dst.len().saturating_sub(1);
+    for (slot, unit) in dst.iter_mut().take(max_chars).zip(src.encode_utf16()) {
         *slot = unit;
     }
 }

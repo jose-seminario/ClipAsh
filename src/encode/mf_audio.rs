@@ -9,7 +9,7 @@ use windows::core::Result;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFTEnumEx, MFT_CATEGORY_AUDIO_ENCODER,
-    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_ENUM_FLAG, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
@@ -241,7 +241,7 @@ fn activate_aac_encoder() -> Result<IMFTransform> {
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_AUDIO_ENCODER,
-            flags,
+            MFT_ENUM_FLAG(flags),
             None,
             Some(&output_info),
             &mut raw_ptr,
