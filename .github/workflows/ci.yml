@@ -58,3 +58,10 @@ jobs:
 
       - name: Build release
         run: cargo build --release --verbose
+
+      - name: Upload clipash.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipash-windows-x64
+          path: target/release/clipash.exe
+          if-no-files-found: error
