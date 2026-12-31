@@ -20,24 +20,32 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Check ffmpeg and ffprobe availability
+      - name: Ensure ffmpeg and ffprobe are available
         shell: pwsh
         run: |
-          $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
-          if ($ffmpeg) {
-            Write-Host "ffmpeg found at: $($ffmpeg.Source)"
+          $hasFfmpeg = $false
+          if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
             ffmpeg -version | Select-Object -First 3
-          } else {
-            Write-Host "::warning::ffmpeg is not pre-installed on this windows-latest runner"
+            if ($LASTEXITCODE -eq 0) {
+              $hasFfmpeg = $true
+              Write-Host "RESULT: ffmpeg was pre-installed on windows-latest."
+            }
           }
-
-          $ffprobe = Get-Command ffprobe -ErrorAction SilentlyContinue
-          if ($ffprobe) {
-            Write-Host "ffprobe found at: $($ffprobe.Source)"
-            ffprobe -version | Select-Object -First 3
-          } else {
-            Write-Host "::warning::ffprobe is not pre-installed on this windows-latest runner"
+          if (-not $hasFfmpeg) {
+            Write-Host "RESULT: ffmpeg was NOT pre-installed on windows-latest; installing via Chocolatey..."
+            choco install ffmpeg -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+            $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+            $env:Path = "$machinePath;$userPath"
+            if ($env:ChocolateyInstall) {
+              "$env:ChocolateyInstall\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+            ffmpeg -version | Select-Object -First 3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          ffprobe -version | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check formatting
         run: cargo fmt --all -- --check
