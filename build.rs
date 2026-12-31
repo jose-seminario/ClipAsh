@@ -11,7 +11,10 @@ fn main() {
         assert!(manifest_path.exists(), "app.manifest not found");
 
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest_path.display());
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest_path.display()
+        );
         println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
     }
 }

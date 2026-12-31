@@ -129,7 +129,11 @@ mod tests {
             let ticks_10s = QpcTicks(qpf * 10);
             let hns = clock.qpc_to_hns(ticks_10s);
             assert_eq!(hns, HnsTimestamp(10 * HNS_PER_SEC));
-            assert_ne!(hns.as_hns(), ticks_10s.0, "assuming identity must fail when qpf != 10 MHz");
+            assert_ne!(
+                hns.as_hns(),
+                ticks_10s.0,
+                "assuming identity must fail when qpf != 10 MHz"
+            );
 
             // Fractional timestamp: 123.4567 seconds rounded to nearest tick.
             let ticks = QpcTicks(((qpf as i128 * 1_234_567) / 10_000) as i64);
