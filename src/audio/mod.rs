@@ -21,9 +21,15 @@ pub fn downmix_to_stereo_f32(input: &[f32], channels: usize) -> Vec<f32> {
         let (l, r) = match channels {
             1 => (frame[0], frame[0]),
             // 3ch: L, R, C
-            3 => (frame[0] + inv_sqrt2 * frame[2], frame[1] + inv_sqrt2 * frame[2]),
+            3 => (
+                frame[0] + inv_sqrt2 * frame[2],
+                frame[1] + inv_sqrt2 * frame[2],
+            ),
             // 4ch: L, R, LS, RS
-            4 => (frame[0] + inv_sqrt2 * frame[2], frame[1] + inv_sqrt2 * frame[3]),
+            4 => (
+                frame[0] + inv_sqrt2 * frame[2],
+                frame[1] + inv_sqrt2 * frame[3],
+            ),
             // 6ch (5.1): L, R, C, LFE, LS, RS
             6 => (
                 frame[0] + inv_sqrt2 * frame[2] + inv_sqrt2 * frame[4],
@@ -49,7 +55,10 @@ mod tests {
 
     #[test]
     fn downmix_mono_to_stereo_duplicates() {
-        assert_eq!(downmix_to_stereo_f32(&[0.25, -0.5], 1), vec![0.25, 0.25, -0.5, -0.5]);
+        assert_eq!(
+            downmix_to_stereo_f32(&[0.25, -0.5], 1),
+            vec![0.25, 0.25, -0.5, -0.5]
+        );
     }
 
     #[test]

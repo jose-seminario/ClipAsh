@@ -31,7 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ui::tray::{open_folder, run_tray_loop, TrayCommand, TrayNotifier};
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
@@ -251,20 +251,16 @@ fn capture_pipeline_loop(
             }
         };
 
-        let converter = match GpuColorConverter::new(
-            &cap.device,
-            &cap.context,
-            cap.width,
-            cap.height,
-            cfg.fps,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                notifier.notify("Clipash — Color", &e.to_string(), true);
-                thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-        };
+        let converter =
+            match GpuColorConverter::new(&cap.device, &cap.context, cap.width, cap.height, cfg.fps)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    notifier.notify("Clipash — Color", &e.to_string(), true);
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            };
 
         // Lazy encoder probe cached per (os_build, adapter_luid) (B3).
         let v_key = EncoderProfileCache::video_key(
@@ -410,7 +406,10 @@ fn capture_pipeline_loop(
 
             // High-resolution CFR pacer sleep.
             next_tick_hns += frame_period_hns;
-            let now_hns = clock.now_hns().unwrap_or(HnsTimestamp(next_tick_hns)).as_hns();
+            let now_hns = clock
+                .now_hns()
+                .unwrap_or(HnsTimestamp(next_tick_hns))
+                .as_hns();
             let remain_hns = next_tick_hns - now_hns;
             if remain_hns > 0 {
                 if let Some(t) = timer {

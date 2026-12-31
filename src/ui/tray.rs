@@ -12,8 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, IDI_APPLICATION,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -189,8 +189,18 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, ID_CMD_SAVE_CLIP, w!("Guardar clip ahora"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_CMD_TOGGLE_PAUSE, w!("Pausar / Reanudar"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_CMD_OPEN_CLIPS, w!("Abrir carpeta Clips"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_CMD_TOGGLE_PAUSE,
+        w!("Pausar / Reanudar"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_CMD_OPEN_CLIPS,
+        w!("Abrir carpeta Clips"),
+    );
     let _ = AppendMenuW(menu, MF_STRING, ID_CMD_QUIT, w!("Salir"));
 
     let mut pt = POINT::default();
@@ -210,7 +220,11 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
 fn copy_utf16_fixed(dst: &mut [u16], src: &str) {
     dst.fill(0);
-    for (slot, unit) in dst.iter_mut().take(dst.len().saturating_sub(1)).zip(src.encode_utf16()) {
+    for (slot, unit) in dst
+        .iter_mut()
+        .take(dst.len().saturating_sub(1))
+        .zip(src.encode_utf16())
+    {
         *slot = unit;
     }
 }

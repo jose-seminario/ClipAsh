@@ -7,8 +7,8 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use windows::core::Result;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Audio, MFTEnumEx, MFAudioFormat_AAC, MFAudioFormat_PCM, MFT_CATEGORY_AUDIO_ENCODER,
+    IMFActivate, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFTEnumEx, MFT_CATEGORY_AUDIO_ENCODER,
     MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -70,8 +70,8 @@ impl MfAacEncoder {
         }
 
         let out_info = unsafe { mft.GetOutputStreamInfo(0)? };
-        let mft_provides_samples = (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)
-            != 0;
+        let mft_provides_samples =
+            (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
         let output_buf_size = out_info.cbSize.max(8192);
 
         unsafe {

@@ -120,10 +120,7 @@ impl WasapiCapture {
     /// Drains all currently queued WASAPI packets, inserting silence across QPC gaps (B4).
     ///
     /// Returns `(stereo_f32_samples, first_sample_hns)` blocks.
-    pub fn drain_packets(
-        &mut self,
-        clock: &MasterClock,
-    ) -> Result<Vec<(Vec<f32>, HnsTimestamp)>> {
+    pub fn drain_packets(&mut self, clock: &MasterClock) -> Result<Vec<(Vec<f32>, HnsTimestamp)>> {
         if self.device_dirty.load(Ordering::Acquire) {
             let _ = self.reconnect();
         }
@@ -183,23 +180,21 @@ impl WasapiCapture {
                 }
             }
 
-            let stereo = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                || data_ptr.is_null()
-            {
-                vec![0.0_f32; num_frames as usize * 2]
-            } else {
-                let sample_count = num_frames as usize * usize::from(self.source_channels);
-                let slice =
-                    unsafe { std::slice::from_raw_parts(data_ptr as *const f32, sample_count) };
-                downmix_to_stereo_f32(slice, usize::from(self.source_channels))
-            };
+            let stereo =
+                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
+                    vec![0.0_f32; num_frames as usize * 2]
+                } else {
+                    let sample_count = num_frames as usize * usize::from(self.source_channels);
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(data_ptr as *const f32, sample_count) };
+                    downmix_to_stereo_f32(slice, usize::from(self.source_channels))
+                };
 
             unsafe {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
             }
 
-            let pkt_dur_hns =
-                (i64::from(num_frames) * HNS_PER_SEC) / i64::from(TARGET_SAMPLE_RATE);
+            let pkt_dur_hns = (i64::from(num_frames) * HNS_PER_SEC) / i64::from(TARGET_SAMPLE_RATE);
             self.last_packet_end_hns = Some(HnsTimestamp(pkt_hns.as_hns() + pkt_dur_hns));
             chunks.push((stereo, pkt_hns));
         }
