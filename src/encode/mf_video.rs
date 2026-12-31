@@ -10,7 +10,7 @@ use crate::muxer::split_annex_b_nalus;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
-use windows::core::{Interface, Result, VARIANT};
+use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
@@ -32,6 +32,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Variant::VARIANT;
 
 /// Hardware MFT video encoder operating zero-copy on D3D11 `NV12` textures.
 pub struct MfVideoEncoder {
