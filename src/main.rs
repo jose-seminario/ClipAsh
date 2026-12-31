@@ -1,6 +1,7 @@
 mod buffer;
 mod clock;
 mod config;
+mod muxer;
 
 use clock::MasterClock;
 use config::Config;
