@@ -829,11 +829,11 @@ fn build_video_stsd(cfg: &crate::buffer::VideoTrackConfig) -> Result<Vec<u8>, Mu
 fn build_avcc(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Vec<u8> {
     let sps0 = &sps_list[0];
     let mut body = vec![
-        1, // configurationVersion
+        1,       // configurationVersion
         sps0[1], // AVCProfileIndication
         sps0[2], // profile_compatibility
         sps0[3], // AVCLevelIndication
-        0xFF, // 0xFC reserved + 3 (4-byte NAL length)
+        0xFF,    // 0xFC reserved + 3 (4-byte NAL length)
         0xE0 | (sps_list.len() as u8),
     ];
     for sps in sps_list {
