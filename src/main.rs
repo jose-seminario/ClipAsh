@@ -1,3 +1,4 @@
+mod buffer;
 mod clock;
 mod config;
 
