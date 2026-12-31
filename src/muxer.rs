@@ -828,13 +828,14 @@ fn build_video_stsd(cfg: &crate::buffer::VideoTrackConfig) -> Result<Vec<u8>, Mu
 #[allow(dead_code)]
 fn build_avcc(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Vec<u8> {
     let sps0 = &sps_list[0];
-    let mut body = Vec::new();
-    body.push(1); // configurationVersion
-    body.push(sps0[1]); // AVCProfileIndication
-    body.push(sps0[2]); // profile_compatibility
-    body.push(sps0[3]); // AVCLevelIndication
-    body.push(0xFF); // 0xFC reserved + 3 (4-byte NAL length)
-    body.push(0xE0 | (sps_list.len() as u8));
+    let mut body = vec![
+        1, // configurationVersion
+        sps0[1], // AVCProfileIndication
+        sps0[2], // profile_compatibility
+        sps0[3], // AVCLevelIndication
+        0xFF, // 0xFC reserved + 3 (4-byte NAL length)
+        0xE0 | (sps_list.len() as u8),
+    ];
     for sps in sps_list {
         body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
         body.extend_from_slice(sps);
@@ -902,9 +903,8 @@ fn build_hvcc(
     pps_list: &[Vec<u8>],
 ) -> Result<Vec<u8>, MuxError> {
     let ptl = parse_hevc_sps_ptl(&sps_list[0])?;
-    let mut body = Vec::new();
-    body.push(1); // configurationVersion
-    body.push(ptl.general_profile_space_tier_idc);
+    // configurationVersion = 1
+    let mut body = vec![1, ptl.general_profile_space_tier_idc];
     body.extend_from_slice(&ptl.general_profile_compatibility_flags);
     body.extend_from_slice(&ptl.general_constraint_indicator_flags);
     body.push(ptl.general_level_idc);
