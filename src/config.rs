@@ -534,7 +534,9 @@ pub fn sanitize_ntfs_name(raw: &str) -> String {
     }
 
     let stem = trimmed.split('.').next().unwrap_or(trimmed);
-    let is_reserved = RESERVED_NTFS_NAMES.iter().any(|res| stem.eq_ignore_ascii_case(res));
+    let is_reserved = RESERVED_NTFS_NAMES
+        .iter()
+        .any(|res| stem.eq_ignore_ascii_case(res));
 
     let with_prefix = if is_reserved {
         format!("_{trimmed}")
@@ -595,7 +597,13 @@ mod tests {
             assert_eq!(cfg.validate().is_ok(), ok);
         }
 
-        for (fps, ok) in [(24, false), (30, true), (60, true), (120, true), (144, false)] {
+        for (fps, ok) in [
+            (24, false),
+            (30, true),
+            (60, true),
+            (120, true),
+            (144, false),
+        ] {
             let cfg = Config {
                 fps,
                 ..Config::default()
@@ -627,17 +635,35 @@ mod tests {
     #[test]
     fn auto_codec_selection_rules() {
         let cfg = Config::default();
-        assert_eq!(cfg.resolve_video_codec(1080, true), ResolvedVideoCodec::H264);
-        assert_eq!(cfg.resolve_video_codec(1440, true), ResolvedVideoCodec::Hevc);
-        assert_eq!(cfg.resolve_video_codec(1440, false), ResolvedVideoCodec::H264);
-        assert_eq!(cfg.resolve_video_codec(2160, true), ResolvedVideoCodec::Hevc);
+        assert_eq!(
+            cfg.resolve_video_codec(1080, true),
+            ResolvedVideoCodec::H264
+        );
+        assert_eq!(
+            cfg.resolve_video_codec(1440, true),
+            ResolvedVideoCodec::Hevc
+        );
+        assert_eq!(
+            cfg.resolve_video_codec(1440, false),
+            ResolvedVideoCodec::H264
+        );
+        assert_eq!(
+            cfg.resolve_video_codec(2160, true),
+            ResolvedVideoCodec::Hevc
+        );
 
         let hevc = Config {
             video_codec: VideoCodecPref::Hevc,
             ..Config::default()
         };
-        assert_eq!(hevc.resolve_video_codec(1080, true), ResolvedVideoCodec::Hevc);
-        assert_eq!(hevc.resolve_video_codec(1080, false), ResolvedVideoCodec::H264);
+        assert_eq!(
+            hevc.resolve_video_codec(1080, true),
+            ResolvedVideoCodec::Hevc
+        );
+        assert_eq!(
+            hevc.resolve_video_codec(1080, false),
+            ResolvedVideoCodec::H264
+        );
     }
 
     #[test]
@@ -668,7 +694,14 @@ mod tests {
 
     #[test]
     fn utf16_description_replaces_invalid_surrogates() {
-        let units = [b'H' as u16, b'i' as u16, 0xD800, b'!' as u16, 0, b'X' as u16];
+        let units = [
+            b'H' as u16,
+            b'i' as u16,
+            0xD800,
+            b'!' as u16,
+            0,
+            b'X' as u16,
+        ];
         assert_eq!(decode_utf16_description(&units), "Hi_!");
     }
 
@@ -691,7 +724,9 @@ mod tests {
     fn hot_reload_preserves_last_good_on_error() {
         let mut store = ConfigStore::new(Config::default()).unwrap();
         let initial = store.current();
-        assert!(store.reload_from_str("clip_duration_secs = [broken").is_err());
+        assert!(store
+            .reload_from_str("clip_duration_secs = [broken")
+            .is_err());
         assert_eq!(store.current(), initial);
 
         let updated = store.reload_from_str("clip_duration_secs = 45\n").unwrap();
@@ -708,6 +743,9 @@ mod tests {
         let est = cfg.estimated_ram_bytes(2560, 1440);
         // Active = 122 s, previous = capped at 60 s.
         assert!(est.previous_peak_bytes < est.active_bytes / 2);
-        assert_eq!(est.total_peak_bytes, est.active_bytes + est.previous_peak_bytes);
+        assert_eq!(
+            est.total_peak_bytes,
+            est.active_bytes + est.previous_peak_bytes
+        );
     }
 }

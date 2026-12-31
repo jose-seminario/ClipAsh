@@ -599,7 +599,9 @@ fn build_moov(
 ) -> Result<Vec<u8>, MuxError> {
     let mut movie_duration = video.duration_mdhd;
     for a in audios {
-        let a_total = a.start_offset_movie.saturating_add(a.visible_duration_movie);
+        let a_total = a
+            .start_offset_movie
+            .saturating_add(a.visible_duration_movie);
         if a_total > movie_duration {
             movie_duration = a_total;
         }
@@ -617,7 +619,12 @@ fn build_moov(
             .iter()
             .filter(|t| !t.packets.is_empty()),
     ) {
-        body.extend_from_slice(&build_audio_trak(plan, snap_track, chunk_offsets, use_co64)?);
+        body.extend_from_slice(&build_audio_trak(
+            plan,
+            snap_track,
+            chunk_offsets,
+            use_co64,
+        )?);
     }
 
     Ok(wrap_box(b"moov", &body))
@@ -724,7 +731,13 @@ fn build_video_trak(
     chunk_offsets: &[u64],
     use_co64: bool,
 ) -> Result<Vec<u8>, MuxError> {
-    let tkhd = build_tkhd(plan.track_id, plan.duration_mdhd, cfg.width, cfg.height, false);
+    let tkhd = build_tkhd(
+        plan.track_id,
+        plan.duration_mdhd,
+        cfg.width,
+        cfg.height,
+        false,
+    );
     let edts = build_edts(&[(plan.duration_mdhd, 0)]);
 
     let mdhd = build_mdhd(MOVIE_TIMESCALE, plan.duration_mdhd);
@@ -1186,13 +1199,8 @@ fn query_free_disk_bytes(dir: &Path) -> Result<u64, MuxError> {
 
     // SAFETY: `wide` is NUL-terminated UTF-16 and `free_available` is a valid mutable pointer.
     unsafe {
-        GetDiskFreeSpaceExW(
-            PCWSTR(wide.as_ptr()),
-            Some(&mut free_available),
-            None,
-            None,
-        )
-        .map_err(|e| MuxError::Io(io::Error::other(e.to_string())))?;
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_available), None, None)
+            .map_err(|e| MuxError::Io(io::Error::other(e.to_string())))?;
     }
     Ok(free_available)
 }
