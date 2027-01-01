@@ -1,5 +1,8 @@
-//! Native Win32 system tray icon (`Shell_NotifyIconW`) with minimal context menu.
+//! Native Win32 system tray icon (`Shell_NotifyIconW`) with context menu and on-demand Win32
+//! Settings & Control Panel.
 
+use super::settings::show_settings_window;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -10,20 +13,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-    HICON, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, CW_USEDEFAULT, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+pub const WM_SHOW_SETTINGS_PANEL: u32 = WM_APP + 2;
+
+const ID_CMD_OPEN_PANEL: usize = 1000;
 const ID_CMD_SAVE_CLIP: usize = 1001;
 const ID_CMD_TOGGLE_PAUSE: usize = 1002;
 const ID_CMD_COMPRESS_LAST: usize = 1003;
 const ID_CMD_OPEN_CLIPS: usize = 1004;
 const ID_CMD_QUIT: usize = 1005;
 
-/// Commands sent from the tray context menu to the orchestrator.
+/// Commands sent from the tray context menu or settings panel to the orchestrator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     SaveClip,
@@ -69,17 +76,35 @@ impl TrayNotifier {
 
 struct TrayContext {
     tx: Sender<TrayCommand>,
+    config_path: PathBuf,
+    settings_hwnd: Option<HWND>,
     taskbar_created_msg: u32,
     icon: HICON,
+}
+
+/// Signals an already-running ClipAsh instance to pop open its Settings & Control Panel.
+pub fn focus_existing_instance_panel() {
+    if let Ok(hwnd) = unsafe { FindWindowW(w!("ClipashTrayWindow"), None) } {
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_SHOW_SETTINGS_PANEL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// Runs the native Win32 tray icon message loop on the calling thread until Quit.
 pub fn run_tray_loop<R>(
     tx: Sender<TrayCommand>,
+    config_path: PathBuf,
+    open_panel_on_start: bool,
     on_ready: impl FnOnce(TrayNotifier) -> R,
 ) -> windows::core::Result<R> {
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("ClipashTrayWindow");
+
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let icon: HICON = unsafe { LoadIconW(None, IDI_APPLICATION)? };
 
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wnd_proc),
@@ -91,11 +116,10 @@ pub fn run_tray_loop<R>(
         let _ = RegisterClassW(&wc);
     }
 
-    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let icon: HICON = unsafe { LoadIconW(None, IDI_APPLICATION)? };
-
     let ctx_ptr = Box::into_raw(Box::new(TrayContext {
         tx,
+        config_path,
+        settings_hwnd: None,
         taskbar_created_msg,
         icon,
     }));
@@ -129,6 +153,12 @@ pub fn run_tray_loop<R>(
         hwnd_raw: hwnd.0 as usize,
     });
 
+    if open_panel_on_start {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SHOW_SETTINGS_PANEL, WPARAM(0), LPARAM(0));
+        }
+    }
+
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         unsafe {
@@ -138,6 +168,12 @@ pub fn run_tray_loop<R>(
     }
 
     unsafe {
+        let ctx = &mut *ctx_ptr;
+        if let Some(sh) = ctx.settings_hwnd.take() {
+            if IsWindow(Some(sh)).as_bool() {
+                let _ = DestroyWindow(sh);
+            }
+        }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(ctx_ptr));
@@ -151,7 +187,7 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(ctx) = get_ctx(hwnd) {
+    if let Some(ctx) = get_ctx_mut(hwnd) {
         if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
             let nid = make_tray_nid(hwnd, ctx.icon);
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -159,19 +195,41 @@ unsafe extern "system" fn tray_wnd_proc(
         }
     }
     match msg {
+        WM_SHOW_SETTINGS_PANEL => {
+            if let Some(ctx) = get_ctx_mut(hwnd) {
+                show_settings_window(
+                    &mut ctx.settings_hwnd,
+                    ctx.tx.clone(),
+                    ctx.config_path.clone(),
+                );
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_CALLBACK if lparam.0 as u32 == WM_LBUTTONUP => {
+            if let Some(ctx) = get_ctx_mut(hwnd) {
+                show_settings_window(
+                    &mut ctx.settings_hwnd,
+                    ctx.tx.clone(),
+                    ctx.config_path.clone(),
+                );
+            }
+            LRESULT(0)
+        }
         WM_TRAY_CALLBACK if lparam.0 as u32 == WM_RBUTTONUP => {
             show_context_menu(hwnd);
             LRESULT(0)
         }
-        WM_TRAY_CALLBACK if lparam.0 as u32 == WM_LBUTTONDBLCLK => {
-            if let Some(ctx) = get_ctx(hwnd) {
-                let _ = ctx.tx.send(TrayCommand::OpenClipsFolder);
-            }
-            LRESULT(0)
-        }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            if let Some(ctx) = get_ctx(hwnd) {
+            if let Some(ctx) = get_ctx_mut(hwnd) {
+                if id == ID_CMD_OPEN_PANEL {
+                    show_settings_window(
+                        &mut ctx.settings_hwnd,
+                        ctx.tx.clone(),
+                        ctx.config_path.clone(),
+                    );
+                    return LRESULT(0);
+                }
                 let cmd = match id {
                     ID_CMD_SAVE_CLIP => Some(TrayCommand::SaveClip),
                     ID_CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
@@ -197,13 +255,13 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-unsafe fn get_ctx<'a>(hwnd: HWND) -> Option<&'a TrayContext> {
+unsafe fn get_ctx_mut<'a>(hwnd: HWND) -> Option<&'a mut TrayContext> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_USERDATA};
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
     if ptr.is_null() {
         None
     } else {
-        Some(&*ptr)
+        Some(&mut *ptr)
     }
 }
 
@@ -211,6 +269,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_CMD_OPEN_PANEL,
+        w!("Panel y Ajustes de ClipAsh..."),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_CMD_SAVE_CLIP, w!("Guardar clip ahora"));
     let _ = AppendMenuW(
         menu,
@@ -230,6 +295,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         ID_CMD_OPEN_CLIPS,
         w!("Abrir carpeta Clips"),
     );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_CMD_QUIT, w!("Salir"));
 
     let mut pt = POINT::default();
@@ -244,12 +310,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         hwnd,
         None,
     );
-    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-        Some(hwnd),
-        windows::Win32::UI::WindowsAndMessaging::WM_NULL,
-        WPARAM(0),
-        LPARAM(0),
-    );
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
 
@@ -263,7 +324,10 @@ fn make_tray_nid(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..Default::default()
     };
-    copy_utf16_fixed(&mut nid.szTip, "Clipash — Replay Recorder");
+    copy_utf16_fixed(
+        &mut nid.szTip,
+        "ClipAsh — Replay Recorder (clic para abrir panel)",
+    );
     nid
 }
 

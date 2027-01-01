@@ -37,7 +37,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use ui::tray::{open_folder, run_tray_loop, TrayCommand, TrayNotifier};
+use ui::tray::{
+    focus_existing_instance_panel, open_folder, run_tray_loop, TrayCommand, TrayNotifier,
+};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -84,10 +86,12 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
+    let open_panel_on_start = args.iter().any(|a| a == "--ui");
 
-    // Single-instance guard.
+    // Single-instance guard: if already running, bring the existing instance's panel to front!
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\Clipash_SingleInstance_Mutex"))? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        focus_existing_instance_panel();
         unsafe {
             let _ = CloseHandle(mutex);
         }
@@ -127,58 +131,63 @@ fn main() -> Result<()> {
     let initial_hotkey_spec = cfg.hotkey_spec().expect("validated hotkey");
 
     let running_for_workers = Arc::clone(&running);
-    let handles = run_tray_loop(tray_tx, move |notifier| {
-        // Install event-driven foreground window hook on the Win32 message thread (I9).
-        let fg_hook = ForegroundHook::install();
+    let cfg_path_for_tray = cfg_path.clone();
+    let handles = run_tray_loop(
+        tray_tx,
+        cfg_path_for_tray,
+        open_panel_on_start,
+        move |notifier| {
+            // Install event-driven foreground window hook on the Win32 message thread (I9).
+            let fg_hook = ForegroundHook::install();
 
-        // Start muxer worker thread.
-        let mux_notifier = notifier.clone();
-        let mux_last_clip = Arc::clone(&last_saved_clip);
-        let mux_thread = thread::Builder::new()
-            .name("clipash-muxer".to_string())
-            .spawn(move || muxer_worker(save_rx, mux_last_clip, mux_notifier))
-            .expect("spawn muxer thread");
+            // Start muxer worker thread.
+            let mux_notifier = notifier.clone();
+            let mux_last_clip = Arc::clone(&last_saved_clip);
+            let mux_thread = thread::Builder::new()
+                .name("clipash-muxer".to_string())
+                .spawn(move || muxer_worker(save_rx, mux_last_clip, mux_notifier))
+                .expect("spawn muxer thread");
 
-        // Start capture + encode + audio pipeline thread.
-        let pipe_cfg_store = Arc::clone(&cfg_store);
-        let pipe_ring = Arc::clone(&ring);
-        let pipe_running = Arc::clone(&running_for_workers);
-        let pipe_paused = Arc::clone(&paused);
-        let pipe_det_frozen = Arc::clone(&frozen_by_detector);
-        let pipe_det_mon = Arc::clone(&detected_monitor_idx);
-        let pipe_restart = Arc::clone(&pipeline_restart_needed);
-        let pipe_notifier = notifier.clone();
-        let pipe_thread = thread::Builder::new()
-            .name("clipash-capture".to_string())
-            .spawn(move || {
-                capture_pipeline_loop(
-                    clock,
-                    pipe_cfg_store,
-                    pipe_ring,
-                    pipe_running,
-                    pipe_paused,
-                    pipe_det_frozen,
-                    pipe_det_mon,
-                    pipe_restart,
-                    pipe_notifier,
-                    BackendPreference::Auto,
-                );
-            })
-            .expect("spawn capture thread");
+            // Start capture + encode + audio pipeline thread.
+            let pipe_cfg_store = Arc::clone(&cfg_store);
+            let pipe_ring = Arc::clone(&ring);
+            let pipe_running = Arc::clone(&running_for_workers);
+            let pipe_paused = Arc::clone(&paused);
+            let pipe_det_frozen = Arc::clone(&frozen_by_detector);
+            let pipe_det_mon = Arc::clone(&detected_monitor_idx);
+            let pipe_restart = Arc::clone(&pipeline_restart_needed);
+            let pipe_notifier = notifier.clone();
+            let pipe_thread = thread::Builder::new()
+                .name("clipash-capture".to_string())
+                .spawn(move || {
+                    capture_pipeline_loop(
+                        clock,
+                        pipe_cfg_store,
+                        pipe_ring,
+                        pipe_running,
+                        pipe_paused,
+                        pipe_det_frozen,
+                        pipe_det_mon,
+                        pipe_restart,
+                        pipe_notifier,
+                        BackendPreference::Auto,
+                    );
+                })
+                .expect("spawn capture thread");
 
-        // Coordinator thread: hotkey lifecycle, tray commands, config hot-reload, and game detector.
-        let coord_running = Arc::clone(&running_for_workers);
-        let coord_paused = Arc::clone(&paused);
-        let coord_det_frozen = Arc::clone(&frozen_by_detector);
-        let coord_det_mon = Arc::clone(&detected_monitor_idx);
-        let coord_restart = Arc::clone(&pipeline_restart_needed);
-        let coord_game_name = Arc::clone(&active_game_name);
-        let coord_ring = Arc::clone(&ring);
-        let coord_cfg_store = Arc::clone(&cfg_store);
-        let coord_last_save = Arc::clone(&last_save_at);
-        let coord_last_clip = Arc::clone(&last_saved_clip);
-        let coord_notifier = notifier.clone();
-        let coord_thread = thread::Builder::new()
+            // Coordinator thread: hotkey lifecycle, tray commands, config hot-reload, and game detector.
+            let coord_running = Arc::clone(&running_for_workers);
+            let coord_paused = Arc::clone(&paused);
+            let coord_det_frozen = Arc::clone(&frozen_by_detector);
+            let coord_det_mon = Arc::clone(&detected_monitor_idx);
+            let coord_restart = Arc::clone(&pipeline_restart_needed);
+            let coord_game_name = Arc::clone(&active_game_name);
+            let coord_ring = Arc::clone(&ring);
+            let coord_cfg_store = Arc::clone(&cfg_store);
+            let coord_last_save = Arc::clone(&last_save_at);
+            let coord_last_clip = Arc::clone(&last_saved_clip);
+            let coord_notifier = notifier.clone();
+            let coord_thread = thread::Builder::new()
             .name("clipash-coord".to_string())
             .spawn(move || {
                 let err_notifier = coord_notifier.clone();
@@ -403,21 +412,22 @@ fn main() -> Result<()> {
             })
             .expect("spawn coordinator thread");
 
-        if let Some(warn) = cfg_warning {
-            notifier.notify("Clipash — config.toml", &warn, true);
-        } else {
-            notifier.notify(
-                "Clipash activo",
-                &format!(
-                    "Pulsa {} para guardar los últimos {} s.",
-                    cfg.hotkey, cfg.clip_duration_secs
-                ),
-                false,
-            );
-        }
+            if let Some(warn) = cfg_warning {
+                notifier.notify("Clipash — config.toml", &warn, true);
+            } else {
+                notifier.notify(
+                    "Clipash activo",
+                    &format!(
+                        "Pulsa {} para guardar los últimos {} s.",
+                        cfg.hotkey, cfg.clip_duration_secs
+                    ),
+                    false,
+                );
+            }
 
-        (fg_hook, coord_thread, pipe_thread, mux_thread)
-    });
+            (fg_hook, coord_thread, pipe_thread, mux_thread)
+        },
+    );
 
     running.store(false, Ordering::Release);
     let res = match handles {

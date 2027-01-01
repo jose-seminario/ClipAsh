@@ -1,3 +1,4 @@
-//! Pure Win32 native UI layer (system tray icon, context menu, balloon notifications).
+//! Minimal native Win32 UI module (`Shell_NotifyIconW` system tray + native settings panel).
 
+pub mod settings;
 pub mod tray;
