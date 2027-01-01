@@ -46,7 +46,7 @@ pub const MOD_SHIFT: u32 = 0x0004;
 /// Win32 `MOD_WIN` constant.
 pub const MOD_WIN: u32 = 0x0008;
 
-/// Default process blacklist excluding browsers, players, shell, and overlays (M2).
+/// Default process blacklist excluding browsers, IDEs, players, shell, and overlays (M2).
 pub const DEFAULT_EXCLUDED_PROCESSES: &[&str] = &[
     "chrome.exe",
     "msedge.exe",
@@ -69,6 +69,32 @@ pub const DEFAULT_EXCLUDED_PROCESSES: &[&str] = &[
     "steamwebhelper.exe",
     "GameBar.exe",
     "GameBarFTServer.exe",
+    "Antigravity.exe",
+    "Code.exe",
+    "Cursor.exe",
+    "devenv.exe",
+    "WindowsTerminal.exe",
+    "Taskmgr.exe",
+    "Spotify.exe",
+    "WhatsApp.exe",
+    "Telegram.exe",
+    "Notion.exe",
+];
+
+/// Non-game desktop/IDE apps always excluded unless explicitly added to `include_processes`.
+pub const ALWAYS_NON_GAME_PROCESSES: &[&str] = &[
+    "explorer.exe",
+    "ApplicationFrameHost.exe",
+    "Antigravity.exe",
+    "Code.exe",
+    "Cursor.exe",
+    "WindowsTerminal.exe",
+    "Taskmgr.exe",
+    "SearchApp.exe",
+    "ShellExperienceHost.exe",
+    "StartMenuExperienceHost.exe",
+    "LockApp.exe",
+    "TextInputHost.exe",
 ];
 
 /// Reserved Windows device names prohibited on NTFS (A6).
@@ -170,6 +196,20 @@ pub enum VideoCodecPref {
     Hevc,
 }
 
+/// Quality & editing compatibility preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    /// Standard high quality (25 / 45 / 75 Mbps, 192 kbps AAC).
+    Balanced,
+    /// Maximum NVENC fidelity (50 / 80 / 120 Mbps, 256 kbps AAC).
+    #[default]
+    Ultra,
+    /// DaVinci Resolve Free & Studio color-grading profile: H.264 High Profile, 0 B-frames,
+    /// BT.709 + pasp 1:1, 60 / 95 / 140 Mbps, 320 kbps AAC-LC.
+    DavinciGrading,
+}
+
 /// Concrete codec chosen after probing hardware support and capture height.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +246,7 @@ pub struct Config {
     pub hotkey: String,
     pub clip_duration_secs: u32,
     pub fps: u32,
+    pub quality_preset: QualityPreset,
     pub video_codec: VideoCodecPref,
     pub video_bitrate_mbps: Option<u32>,
     pub audio_bitrate_kbps: u32,
@@ -226,6 +267,7 @@ impl Default for Config {
             hotkey: DEFAULT_HOTKEY.to_string(),
             clip_duration_secs: DEFAULT_CLIP_DURATION_SECS,
             fps: 60,
+            quality_preset: QualityPreset::default(),
             video_codec: VideoCodecPref::default(),
             video_bitrate_mbps: None,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
@@ -357,6 +399,9 @@ impl Config {
     }
 
     /// Resolves the concrete video codec for the given frame height and hardware capability (A4).
+    ///
+    /// In [`QualityPreset::DavinciGrading`] with `video_codec = "auto"`, prefers H.264 High
+    /// Profile so both DaVinci Resolve Free and Studio decode natively on GPU without paid codecs.
     #[allow(dead_code)]
     pub fn resolve_video_codec(&self, height: u32, hevc_supported: bool) -> ResolvedVideoCodec {
         match self.video_codec {
@@ -369,7 +414,9 @@ impl Config {
                 }
             }
             VideoCodecPref::Auto => {
-                if height >= 1440 && hevc_supported {
+                if self.quality_preset == QualityPreset::DavinciGrading {
+                    ResolvedVideoCodec::H264
+                } else if height >= 1440 && hevc_supported {
                     ResolvedVideoCodec::Hevc
                 } else {
                     ResolvedVideoCodec::H264
@@ -378,17 +425,48 @@ impl Config {
         }
     }
 
-    /// Returns the effective video bitrate in Mbps (manual override or resolution default).
+    /// Returns the effective video bitrate in Mbps (manual override or preset/resolution default).
     pub fn effective_video_bitrate_mbps(&self, _width: u32, height: u32) -> u32 {
         if let Some(mbps) = self.video_bitrate_mbps {
             return mbps;
         }
-        if height >= 2160 {
-            75
-        } else if height >= 1440 {
-            45
-        } else {
-            25
+        match self.quality_preset {
+            QualityPreset::Balanced => {
+                if height >= 2160 {
+                    75
+                } else if height >= 1440 {
+                    45
+                } else {
+                    25
+                }
+            }
+            QualityPreset::Ultra => {
+                if height >= 2160 {
+                    120
+                } else if height >= 1440 {
+                    80
+                } else {
+                    50
+                }
+            }
+            QualityPreset::DavinciGrading => {
+                if height >= 2160 {
+                    140
+                } else if height >= 1440 {
+                    95
+                } else {
+                    60
+                }
+            }
+        }
+    }
+
+    /// Returns effective audio bitrate in kbps, boosting to 320 kbps for DaVinci Grading preset.
+    pub fn effective_audio_bitrate_kbps(&self) -> u32 {
+        match self.quality_preset {
+            QualityPreset::DavinciGrading => self.audio_bitrate_kbps.max(320),
+            QualityPreset::Ultra => self.audio_bitrate_kbps.max(256),
+            QualityPreset::Balanced => self.audio_bitrate_kbps,
         }
     }
 
@@ -562,11 +640,20 @@ pub fn decode_utf16_description(units: &[u16]) -> String {
 }
 
 /// Sanitizes an arbitrary string into a safe NTFS folder/file slug (A6).
+///
+/// Also strips invisible zero-width format characters (e.g. `U+200B` inserted by Call of Duty /
+/// Warzone window titles) and trademark symbols (`®`, `™`).
 #[allow(dead_code)]
 pub fn sanitize_ntfs_name(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
         let code = ch as u32;
+        if matches!(
+            ch,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{FEFF}' | '®' | '™'
+        ) {
+            continue;
+        }
         if code <= 0x1F || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
             cleaned.push('_');
         } else {
@@ -764,6 +851,10 @@ mod tests {
 
         let long_with_dot = format!("{}.rest", "A".repeat(63));
         assert_eq!(sanitize_ntfs_name(&long_with_dot), "A".repeat(63));
+        assert_eq!(
+            sanitize_ntfs_name("C\u{200B}a\u{200B}l\u{200B}l of Duty®"),
+            "Call of Duty"
+        );
     }
 
     #[test]
@@ -807,6 +898,7 @@ mod tests {
             hotkey: "Alt+F8".to_string(),
             clip_duration_secs: 75,
             fps: 120,
+            quality_preset: QualityPreset::DavinciGrading,
             video_codec: VideoCodecPref::Hevc,
             video_bitrate_mbps: Some(55),
             audio_bitrate_kbps: 256,

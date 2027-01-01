@@ -862,7 +862,8 @@ fn build_video_stsd(cfg: &crate::buffer::VideoTrackConfig) -> Result<Vec<u8>, Mu
         }
     };
 
-    // BT.709 color description (`nclx`, primaries=1, transfer=1, matrix=1, full_range=0).
+    // BT.709 color description (`nclx`, primaries=1, transfer=1, matrix=1, full_range=0) +
+    // square pixel aspect ratio (`pasp` 1:1) for DaVinci Resolve / Premiere / QuickTime accuracy.
     let mut colr = Vec::with_capacity(11);
     colr.extend_from_slice(b"nclx");
     colr.extend_from_slice(&1_u16.to_be_bytes());
@@ -870,6 +871,11 @@ fn build_video_stsd(cfg: &crate::buffer::VideoTrackConfig) -> Result<Vec<u8>, Mu
     colr.extend_from_slice(&1_u16.to_be_bytes());
     colr.push(0x00);
     entry.extend_from_slice(&wrap_box(b"colr", &colr));
+
+    let mut pasp = Vec::with_capacity(8);
+    pasp.extend_from_slice(&1_u32.to_be_bytes());
+    pasp.extend_from_slice(&1_u32.to_be_bytes());
+    entry.extend_from_slice(&wrap_box(b"pasp", &pasp));
 
     let sample_entry = wrap_box(tag, &entry);
     let mut stsd_body = Vec::with_capacity(8 + sample_entry.len());

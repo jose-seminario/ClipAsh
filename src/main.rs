@@ -450,6 +450,7 @@ fn main() -> Result<()> {
 fn pipeline_params_changed(old: &Config, new: &Config) -> bool {
     old.monitor != new.monitor
         || old.fps != new.fps
+        || old.quality_preset != new.quality_preset
         || old.video_codec != new.video_codec
         || old.video_bitrate_mbps != new.video_bitrate_mbps
         || old.audio_bitrate_kbps != new.audio_bitrate_kbps
@@ -746,6 +747,7 @@ fn capture_pipeline_loop(
         // Audio setup (Game loopback + optional Mic) with cached AAC priming (B3).
         let a_key = EncoderProfileCache::audio_key(os_build, 48_000, 2);
         let cached_priming = cache.aac_priming_samples.get(&a_key).copied();
+        let eff_audio_bps = cfg.effective_audio_bitrate_kbps() * 1_000;
         let mut game_audio = match WasapiCapture::open(true) {
             Ok(a) => {
                 log_line("WASAPI loopback opened OK");
@@ -756,20 +758,19 @@ fn capture_pipeline_loop(
                 None
             }
         };
-        let mut game_enc =
-            match MfAacEncoder::new(48_000, 2, cfg.audio_bitrate_kbps * 1_000, cached_priming) {
-                Ok(e) => {
-                    log_line(&format!(
-                        "MF AAC game encoder OK (priming={})",
-                        e.priming_samples()
-                    ));
-                    Some(e)
-                }
-                Err(e) => {
-                    log_line(&format!("MF AAC game encoder failed: {e}"));
-                    None
-                }
-            };
+        let mut game_enc = match MfAacEncoder::new(48_000, 2, eff_audio_bps, cached_priming) {
+            Ok(e) => {
+                log_line(&format!(
+                    "MF AAC game encoder OK (bitrate={eff_audio_bps}bps priming={})",
+                    e.priming_samples()
+                ));
+                Some(e)
+            }
+            Err(e) => {
+                log_line(&format!("MF AAC game encoder failed: {e}"));
+                None
+            }
+        };
         let mut mic_audio = if cfg.record_mic {
             match WasapiCapture::open(false) {
                 Ok(a) => {
@@ -785,7 +786,7 @@ fn capture_pipeline_loop(
             None
         };
         let mut mic_enc = if mic_audio.is_some() {
-            MfAacEncoder::new(48_000, 2, cfg.audio_bitrate_kbps * 1_000, cached_priming).ok()
+            MfAacEncoder::new(48_000, 2, eff_audio_bps, cached_priming).ok()
         } else {
             None
         };

@@ -1,28 +1,29 @@
-//! Pure Win32 native Settings & Control Panel (`CreateWindowExW` + Common Controls v6)
-//! with interactive hotkey capture ("PRESIONA LA TECLA A ELEGIR"), native Windows 11 folder
-//! picker (`IFileOpenDialog`), "Los últimos ___ segundos" selector with quick presets, pulsing
-//! "Requisitos" button, and live PC diagnostics dialog.
+//! Pure Win32 native Dark Wine / Burgundy Settings & Control Panel (`CreateWindowExW` + DWM
+//! dark titlebar + full Per-Monitor DPI scaling + owner-drawn rounded wine-red controls).
 //!
 //! Zero external GUI crates (`egui`/`winit`/`wgpu`/Electron). Destroys its HWNDs on close so
 //! background recording consumes 0 extra RAM and 0% CPU while ClipAsh lives in the System Tray.
 
-use crate::config::{parse_hotkey, CaptureMode, Config, VideoCodecPref};
-use crate::diagnostics::{run_requirements_scan, CheckStatus};
+use crate::config::{parse_hotkey, CaptureMode, Config, QualityPreset, VideoCodecPref};
+use crate::diagnostics::run_requirements_scan;
 use crate::ui::tray::{open_folder, TrayCommand};
+use std::ffi::c_void;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, InvalidateRect,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
+    FW_SEMIBOLD, HBRUSH, HDC, HFONT, LOGPIXELSX, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETSEL, ODS_SELECTED};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
@@ -34,28 +35,45 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer, LoadCursorW, MessageBoxW,
     RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
-    BS_OWNERDRAW, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_READONLY,
-    GWLP_USERDATA, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SW_RESTORE, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_COPY, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_SETFONT, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_NUMBER, ES_READONLY, GWLP_USERDATA, IDC_ARROW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN,
+    WM_PAINT, WM_SETFONT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
+// --- Dark Wine / Burgundy Palette ---
+const BG_WINDOW: COLORREF = rgb(22, 10, 15); // #160A0F
+const BG_CARD: COLORREF = rgb(36, 15, 23); // #240F17
+const BG_INPUT: COLORREF = rgb(48, 20, 31); // #30141F
+const BORDER_CARD: COLORREF = rgb(98, 32, 52); // #622034
+const WINE_PRIMARY: COLORREF = rgb(142, 22, 56); // #8E1638
+const WINE_PRIMARY_PRESSED: COLORREF = rgb(104, 14, 40); // #680E28
+const WINE_PRIMARY_BORDER: COLORREF = rgb(214, 62, 102); // #D63E66
+const WINE_SECONDARY: COLORREF = rgb(54, 22, 34); // #361622
+const WINE_SECONDARY_PRESSED: COLORREF = rgb(78, 30, 48); // #4E1E30
+const WINE_SECONDARY_BORDER: COLORREF = rgb(134, 48, 74); // #86304A
+const CAPTION_WINE: COLORREF = rgb(30, 12, 19); // #1E0C13
+const TEXT_PRIMARY: COLORREF = rgb(248, 238, 241); // #F8EEF1
+const TEXT_SUBTLE: COLORREF = rgb(216, 178, 190); // #D8B2BE
+
+// Control IDs
 const ID_CMB_MODE: usize = 2001;
 const ID_BTN_PICK_HOTKEY: usize = 2002;
 const ID_EDT_DURATION: usize = 2003;
 const ID_CMB_FPS: usize = 2004;
-const ID_CMB_CODEC: usize = 2005;
-const ID_EDT_VBITRATE: usize = 2006;
-const ID_CHK_MIC: usize = 2007;
-const ID_CHK_FREEZE: usize = 2008;
-const ID_EDT_OUTDIR: usize = 2009;
-const ID_BTN_BROWSE_DIR: usize = 2010;
-const ID_BTN_DUR_15: usize = 2011;
-const ID_BTN_DUR_30: usize = 2012;
-const ID_BTN_DUR_60: usize = 2013;
+const ID_CMB_QUALITY: usize = 2005;
+const ID_CMB_CODEC: usize = 2006;
+const ID_EDT_VBITRATE: usize = 2007;
+const ID_CHK_MIC: usize = 2008;
+const ID_CHK_FREEZE: usize = 2009;
+const ID_EDT_OUTDIR: usize = 2010;
+const ID_BTN_BROWSE_DIR: usize = 2011;
+const ID_BTN_DUR_15: usize = 2012;
+const ID_BTN_DUR_30: usize = 2013;
+const ID_BTN_DUR_60: usize = 2014;
 
 const ID_BTN_SAVE_CLIP: usize = 2101;
 const ID_BTN_DISCORD: usize = 2102;
@@ -65,9 +83,8 @@ const ID_BTN_HIDE: usize = 2105;
 const ID_BTN_REQUIREMENTS: usize = 2106;
 
 const ID_REQ_BTN_RESCAN: usize = 2201;
-const ID_REQ_BTN_COPY: usize = 2202;
-const ID_REQ_BTN_CLOSE: usize = 2203;
-const ID_REQ_EDT_REPORT: usize = 2204;
+const ID_REQ_BTN_CLOSE: usize = 2202;
+const ID_REQ_EDT_REPORT: usize = 2203;
 
 const ID_TIMER_PULSE: usize = 3001;
 const PULSE_INTERVAL_MS: u32 = 45;
@@ -78,14 +95,21 @@ const BST_UNCHECKED_VAL: usize = 0;
 struct SettingsPanelState {
     tx: Sender<TrayCommand>,
     config_path: PathBuf,
+    dpi: i32,
+    brush_bg: HBRUSH,
+    brush_card: HBRUSH,
+    brush_input: HBRUSH,
     font_regular: HFONT,
+    font_semibold: HFONT,
     font_bold: HFONT,
+    font_small: HFONT,
     cmb_mode: HWND,
     btn_hotkey: HWND,
     current_hotkey: String,
     capturing_hotkey: bool,
     edt_duration: HWND,
     cmb_fps: HWND,
+    cmb_quality: HWND,
     cmb_codec: HWND,
     edt_vbitrate: HWND,
     chk_mic: HWND,
@@ -94,10 +118,14 @@ struct SettingsPanelState {
     btn_req: HWND,
     req_hwnd: Option<HWND>,
     pulse_tick: u32,
+    card1_rect: RECT,
+    card2_rect: RECT,
 }
 
 struct RequirementsDialogState {
     output_dir: PathBuf,
+    brush_bg: HBRUSH,
+    brush_input: HBRUSH,
     font_regular: HFONT,
     font_bold: HFONT,
     font_mono: HFONT,
@@ -128,19 +156,19 @@ pub fn try_consume_hotkey_capture(settings_hwnd: Option<HWND>, msg: &MSG) -> boo
     }
 
     let vk = (msg.wParam.0 & 0xFFFF) as u16;
-
-    // Ignore bare modifier presses until the main key is struck.
     if is_modifier_vk(vk) {
         return true;
     }
 
-    // Escape cancels capture and restores the previous hotkey.
     if vk == VK_ESCAPE.0 {
         st.capturing_hotkey = false;
         set_window_text(
             st.btn_hotkey,
             &format_hotkey_button_label(&st.current_hotkey),
         );
+        unsafe {
+            let _ = InvalidateRect(Some(st.btn_hotkey), None, false);
+        }
         return true;
     }
 
@@ -154,7 +182,7 @@ pub fn try_consume_hotkey_capture(settings_hwnd: Option<HWND>, msg: &MSG) -> boo
         show_msg(
             hwnd,
             "ClipAsh — Tecla no soportada",
-            "Usa F1–F24, Numpad0–9, Insert, Home, End, Pause, PrintScreen, o una letra/número junto con Ctrl, Alt o Shift.",
+            "Usa F1–F24, Numpad0–9, Insert, Home, End, PageUp, PageDown, Pause, PrintScreen, o una letra/número con Ctrl, Alt o Shift.",
             true,
         );
         return true;
@@ -165,7 +193,7 @@ pub fn try_consume_hotkey_capture(settings_hwnd: Option<HWND>, msg: &MSG) -> boo
             hwnd,
             "ClipAsh — Atajo requiere modificador",
             &format!(
-                "\"{candidate}\" no se puede usar sola ({err}).\nCombínala con Ctrl, Alt o Shift, o presiona una tecla F1–F24 / Numpad."
+                "\"{candidate}\" no se puede usar sola ({err}).\nCombínala con Ctrl, Alt o Shift, o presiona F1–F24 / Numpad."
             ),
             true,
         );
@@ -175,15 +203,19 @@ pub fn try_consume_hotkey_capture(settings_hwnd: Option<HWND>, msg: &MSG) -> boo
     st.capturing_hotkey = false;
     st.current_hotkey = candidate.clone();
     set_window_text(st.btn_hotkey, &format!("{candidate}  (Guardado ✓)"));
+    unsafe {
+        let _ = InvalidateRect(Some(st.btn_hotkey), None, false);
+    }
 
-    // Save immediately to config.toml so hot-reload registers the new hotkey right away.
-    persist_single_config_update(&st.config_path, |cfg| {
-        cfg.hotkey = candidate.clone();
-    });
+    if !save_form_to_config(hwnd, st, true) {
+        persist_single_config_update(&st.config_path, |cfg| {
+            cfg.hotkey = candidate.clone();
+        });
+    }
     true
 }
 
-/// Opens (or brings to front if already open) the native Win32 ClipAsh control & settings window.
+/// Opens (or brings to front if already open) the DPI-scaled Dark Wine ClipAsh control panel.
 pub fn show_settings_window(
     existing_hwnd: &mut Option<HWND>,
     tx: Sender<TrayCommand>,
@@ -209,7 +241,6 @@ pub fn show_settings_window(
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinst.into(),
         hCursor: cursor,
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
         lpszClassName: class_name,
         ..Default::default()
     };
@@ -222,17 +253,20 @@ pub fn show_settings_window(
         .and_then(|s| Config::from_toml_str(&s).ok())
         .unwrap_or_default();
 
+    let dpi = query_system_dpi();
+    let s = |px: i32| scale_px(px, dpi);
+
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             Default::default(),
             class_name,
-            w!("ClipAsh — Panel de Control y Ajustes"),
+            w!("ClipAsh — Panel de Control"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            528,
-            540,
+            s(596),
+            s(614),
             None,
             None,
             Some(hinst.into()),
@@ -241,90 +275,103 @@ pub fn show_settings_window(
     }) else {
         return;
     };
+    apply_dark_wine_titlebar(hwnd);
 
-    let font_regular = create_ui_font("Segoe UI", 16, FW_NORMAL.0 as i32);
-    let font_bold = create_ui_font("Segoe UI", 18, FW_BOLD.0 as i32);
+    let brush_bg = unsafe { CreateSolidBrush(BG_WINDOW) };
+    let brush_card = unsafe { CreateSolidBrush(BG_CARD) };
+    let brush_input = unsafe { CreateSolidBrush(BG_INPUT) };
 
-    // Header banner
+    let font_regular = create_ui_font("Segoe UI", s(15), FW_NORMAL.0 as i32);
+    let font_semibold = create_ui_font("Segoe UI", s(15), FW_SEMIBOLD.0 as i32);
+    let font_bold = create_ui_font("Segoe UI", s(20), FW_BOLD.0 as i32);
+    let font_small = create_ui_font("Segoe UI", s(13), FW_NORMAL.0 as i32);
+
+    // Header
     let lbl_title = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "ClipAsh · Instant Replay Ultra-Ligero (NVENC / WGC)",
+        "ClipAsh · Instant Replay Pro",
         0,
-        20,
-        14,
-        476,
-        24,
+        s(22),
+        s(14),
+        s(536),
+        s(28),
         0,
     );
-    let _ = create_ctrl(
+    let lbl_sub = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Cerrar esta ventana deja a ClipAsh activo en la bandeja del sistema (0% bloat).",
+        "NVENC 1:1 · Cero bloat · Cerrar esta ventana deja ClipAsh en la bandeja.",
         0,
-        20,
-        38,
-        476,
-        18,
+        s(22),
+        s(42),
+        s(536),
+        s(20),
         0,
     );
 
-    // Quick actions group
-    let _ = create_ctrl(
+    // Card 1: Quick actions
+    let card1_rect = RECT {
+        left: s(18),
+        top: s(70),
+        right: s(562),
+        bottom: s(140),
+    };
+    let lbl_sec1 = create_ctrl(
         hwnd,
-        w!("BUTTON"),
-        "Acciones rápidas",
-        BS_GROUPBOX as u32,
-        16,
-        64,
-        480,
-        66,
+        w!("STATIC"),
+        "ACCIONES RÁPIDAS",
+        0,
+        s(32),
+        s(78),
+        s(260),
+        s(18),
         0,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Guardar Clip Ahora",
-        (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-        28,
-        86,
-        150,
-        32,
+        s(32),
+        s(98),
+        s(170),
+        s(32),
         ID_BTN_SAVE_CLIP,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Discord (<10 MB)",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        186,
-        86,
-        142,
-        32,
+        s(210),
+        s(98),
+        s(164),
+        s(32),
         ID_BTN_DISCORD,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Abrir Carpeta Clips",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        336,
-        86,
-        148,
-        32,
+        s(382),
+        s(98),
+        s(166),
+        s(32),
         ID_BTN_OPEN_DIR,
     );
 
-    // Settings group
-    let _ = create_ctrl(
+    // Card 2: Settings
+    let card2_rect = RECT {
+        left: s(18),
+        top: s(152),
+        right: s(562),
+        bottom: s(506),
+    };
+    let lbl_sec2 = create_ctrl(
         hwnd,
-        w!("BUTTON"),
-        "Configuración de grabación",
-        BS_GROUPBOX as u32,
-        16,
-        140,
-        480,
-        298,
+        w!("STATIC"),
+        "CONFIGURACIÓN DE GRABACIÓN",
+        0,
+        s(32),
+        s(162),
+        s(320),
+        s(18),
         0,
     );
 
@@ -334,10 +381,10 @@ pub fn show_settings_window(
         w!("STATIC"),
         "Modo de captura:",
         0,
-        30,
-        166,
-        165,
-        22,
+        s(32),
+        s(192),
+        s(170),
+        s(22),
         0,
     );
     let cmb_mode = create_ctrl(
@@ -345,123 +392,128 @@ pub fn show_settings_window(
         w!("COMBOBOX"),
         "",
         (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
-        202,
-        162,
-        278,
-        120,
+        s(208),
+        s(188),
+        s(340),
+        s(140),
         ID_CMB_MODE,
     );
     combo_add(cmb_mode, "Automático (solo juegos)");
     combo_add(cmb_mode, "Siempre activo (escritorio + juegos)");
     combo_add(cmb_mode, "En pausa");
-    let mode_idx = match cfg.mode {
-        CaptureMode::Auto => 0,
-        CaptureMode::AlwaysOn => 1,
-        CaptureMode::Paused => 2,
-    };
-    combo_set_sel(cmb_mode, mode_idx);
+    combo_set_sel(
+        cmb_mode,
+        match cfg.mode {
+            CaptureMode::Auto => 0,
+            CaptureMode::AlwaysOn => 1,
+            CaptureMode::Paused => 2,
+        },
+    );
 
-    // Row 2: Interactive Hotkey Capture Button
+    // Row 2: Hotkey capture button
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Tecla para guardar clip:",
+        "Tecla para guardar:",
         0,
-        30,
-        200,
-        165,
-        22,
+        s(32),
+        s(230),
+        s(170),
+        s(22),
         0,
     );
-    let btn_hotkey = create_ctrl(
+    let btn_hotkey = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         &format_hotkey_button_label(&cfg.hotkey),
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        202,
-        195,
-        278,
-        28,
+        s(208),
+        s(225),
+        s(340),
+        s(30),
         ID_BTN_PICK_HOTKEY,
     );
 
-    // Row 3: "Los últimos ___ segundos" + quick preset buttons
+    // Row 3: "Los últimos ___ segundos" + presets
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
         "Grabar los últimos:",
         0,
-        30,
-        236,
-        165,
-        22,
+        s(32),
+        s(268),
+        s(170),
+        s(22),
         0,
     );
     let edt_duration = create_edit(
         hwnd,
         &cfg.clip_duration_secs.to_string(),
         true,
-        202,
-        233,
-        62,
-        24,
+        s(208),
+        s(265),
+        s(62),
+        s(26),
         ID_EDT_DURATION,
     );
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "segundos (5-120)",
+        "segundos (5–120)",
         0,
-        270,
-        236,
-        108,
-        22,
+        s(278),
+        s(268),
+        s(132),
+        s(22),
         0,
     );
-    let _ = create_ctrl(
-        hwnd,
-        w!("BUTTON"),
-        "15s",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        382,
-        233,
-        32,
-        24,
-        ID_BTN_DUR_15,
-    );
-    let _ = create_ctrl(
-        hwnd,
-        w!("BUTTON"),
-        "30s",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        416,
-        233,
-        32,
-        24,
-        ID_BTN_DUR_30,
-    );
-    let _ = create_ctrl(
-        hwnd,
-        w!("BUTTON"),
-        "60s",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        450,
-        233,
-        30,
-        24,
-        ID_BTN_DUR_60,
-    );
+    let _ = create_owner_btn(hwnd, "15s", s(418), s(264), s(40), s(28), ID_BTN_DUR_15);
+    let _ = create_owner_btn(hwnd, "30s", s(463), s(264), s(40), s(28), ID_BTN_DUR_30);
+    let _ = create_owner_btn(hwnd, "60s", s(508), s(264), s(40), s(28), ID_BTN_DUR_60);
 
-    // Row 4: FPS + Codec + Optional Manual Bitrate
+    // Row 4: Quality preset (including DaVinci Resolve Color Grading!)
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Calidad (FPS / Códec):",
+        "Perfil de calidad:",
         0,
-        30,
-        270,
-        165,
-        22,
+        s(32),
+        s(306),
+        s(170),
+        s(22),
+        0,
+    );
+    let cmb_quality = create_ctrl(
+        hwnd,
+        w!("COMBOBOX"),
+        "",
+        (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
+        s(208),
+        s(302),
+        s(340),
+        s(140),
+        ID_CMB_QUALITY,
+    );
+    combo_add(cmb_quality, "DaVinci Resolve (Color Grading · Máx)");
+    combo_add(cmb_quality, "Ultra (Máxima Calidad · 50–120 Mbps)");
+    combo_add(cmb_quality, "Equilibrado (25–75 Mbps)");
+    combo_set_sel(
+        cmb_quality,
+        match cfg.quality_preset {
+            QualityPreset::DavinciGrading => 0,
+            QualityPreset::Ultra => 1,
+            QualityPreset::Balanced => 2,
+        },
+    );
+
+    // Row 5: FPS + Codec + Optional Manual Bitrate
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "FPS / Códec / Mbps:",
+        0,
+        s(32),
+        s(344),
+        s(170),
+        s(22),
         0,
     );
     let cmb_fps = create_ctrl(
@@ -469,94 +521,115 @@ pub fn show_settings_window(
         w!("COMBOBOX"),
         "",
         (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
-        202,
-        267,
-        78,
-        120,
+        s(208),
+        s(340),
+        s(94),
+        s(120),
         ID_CMB_FPS,
     );
     combo_add(cmb_fps, "30 FPS");
     combo_add(cmb_fps, "60 FPS");
     combo_add(cmb_fps, "120 FPS");
-    let fps_idx = match cfg.fps {
-        30 => 0,
-        120 => 2,
-        _ => 1,
-    };
-    combo_set_sel(cmb_fps, fps_idx);
+    combo_set_sel(
+        cmb_fps,
+        match cfg.fps {
+            30 => 0,
+            120 => 2,
+            _ => 1,
+        },
+    );
 
     let cmb_codec = create_ctrl(
         hwnd,
         w!("COMBOBOX"),
         "",
         (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
-        286,
-        267,
-        118,
-        120,
+        s(308),
+        s(340),
+        s(140),
+        s(120),
         ID_CMB_CODEC,
     );
-    combo_add(cmb_codec, "Auto (HEVC)");
-    combo_add(cmb_codec, "H.264 (AVC)");
+    combo_add(cmb_codec, "Auto (Recomendado)");
+    combo_add(cmb_codec, "H.264 High (AVC)");
     combo_add(cmb_codec, "HEVC (H.265)");
-    let codec_idx = match cfg.video_codec {
-        VideoCodecPref::Auto => 0,
-        VideoCodecPref::H264 => 1,
-        VideoCodecPref::Hevc => 2,
-    };
-    combo_set_sel(cmb_codec, codec_idx);
+    combo_set_sel(
+        cmb_codec,
+        match cfg.video_codec {
+            VideoCodecPref::Auto => 0,
+            VideoCodecPref::H264 => 1,
+            VideoCodecPref::Hevc => 2,
+        },
+    );
 
     let vbit_str = cfg
         .video_bitrate_mbps
         .map(|v| v.to_string())
         .unwrap_or_default();
-    let edt_vbitrate = create_edit(hwnd, &vbit_str, true, 410, 267, 38, 24, ID_EDT_VBITRATE);
-    let _ = create_ctrl(hwnd, w!("STATIC"), "Mb", 0, 452, 270, 28, 22, 0);
+    let edt_vbitrate = create_edit(
+        hwnd,
+        &vbit_str,
+        true,
+        s(456),
+        s(340),
+        s(52),
+        s(26),
+        ID_EDT_VBITRATE,
+    );
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "Mbps",
+        0,
+        s(512),
+        s(344),
+        s(40),
+        s(22),
+        0,
+    );
 
-    // Row 5: Output Folder + Native Folder Picker Button ("Elegir...")
+    // Row 6: Output Folder + Browse button
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
         "Dónde guardar clips:",
         0,
-        30,
-        306,
-        165,
-        22,
+        s(32),
+        s(382),
+        s(170),
+        s(22),
         0,
     );
     let edt_outdir = create_edit(
         hwnd,
         &cfg.output_dir.to_string_lossy(),
         false,
-        202,
-        303,
-        196,
-        24,
+        s(208),
+        s(379),
+        s(244),
+        s(26),
         ID_EDT_OUTDIR,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Elegir...",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        404,
-        302,
-        76,
-        26,
+        s(458),
+        s(378),
+        s(90),
+        s(28),
         ID_BTN_BROWSE_DIR,
     );
 
-    // Row 6 & 7: Checkboxes
+    // Row 7 & 8: Checkboxes
     let chk_mic = create_ctrl(
         hwnd,
         w!("BUTTON"),
-        "Grabar micrófono en pista de audio separada (48 kHz AAC-LC)",
+        "Grabar micrófono en pista separada (48 kHz AAC-LC)",
         (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-        30,
-        344,
-        450,
-        22,
+        s(32),
+        s(418),
+        s(516),
+        s(24),
         ID_CHK_MIC,
     );
     set_checked(chk_mic, cfg.record_mic);
@@ -564,60 +637,54 @@ pub fn show_settings_window(
     let chk_freeze = create_ctrl(
         hwnd,
         w!("BUTTON"),
-        "Congelar búfer al hacer Alt+Tab / minimizar juego (0% GPU)",
+        "Congelar búfer al hacer Alt+Tab / minimizar (0% GPU)",
         (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
-        30,
-        374,
-        450,
-        22,
+        s(32),
+        s(446),
+        s(516),
+        s(24),
         ID_CHK_FREEZE,
     );
     set_checked(chk_freeze, cfg.freeze_on_occlusion);
 
-    let _ = create_ctrl(
+    let lbl_tip = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Tip: Bitrate vacío = automático (25 Mbps 1080p · 45 Mbps 1440p · 75 Mbps 4K).",
+        "DaVinci Resolve: H.264 High · 0 B-frames · BT.709 · 60–140 Mbps · AAC 320 kbps.",
         0,
-        30,
-        406,
-        450,
-        20,
+        s(32),
+        s(476),
+        s(516),
+        s(20),
         0,
     );
 
-    // Bottom bar: pulsing "Requisitos" button + Save + Hide
-    let btn_req = create_ctrl(
+    // Bottom bar
+    let btn_req = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Requisitos",
-        (BS_OWNERDRAW as u32) | WS_TABSTOP.0,
-        16,
-        450,
-        138,
-        36,
+        s(18),
+        s(522),
+        s(154),
+        s(38),
         ID_BTN_REQUIREMENTS,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Guardar Ajustes",
-        (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-        234,
-        450,
-        128,
-        36,
+        s(242),
+        s(522),
+        s(152),
+        s(38),
         ID_BTN_APPLY,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Ocultar en Bandeja",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        370,
-        450,
-        126,
-        36,
+        s(402),
+        s(522),
+        s(160),
+        s(38),
         ID_BTN_HIDE,
     );
 
@@ -633,19 +700,34 @@ pub fn show_settings_window(
             Some(WPARAM(font_bold.0 as usize)),
             Some(LPARAM(1)),
         );
+        for sub in [lbl_sub, lbl_sec1, lbl_sec2, lbl_tip] {
+            let _ = SendMessageW(
+                sub,
+                WM_SETFONT,
+                Some(WPARAM(font_small.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
     }
 
     let state = Box::new(SettingsPanelState {
         tx,
         config_path,
+        dpi,
+        brush_bg,
+        brush_card,
+        brush_input,
         font_regular,
+        font_semibold,
         font_bold,
+        font_small,
         cmb_mode,
         btn_hotkey,
         current_hotkey: cfg.hotkey,
         capturing_hotkey: false,
         edt_duration,
         cmb_fps,
+        cmb_quality,
         cmb_codec,
         edt_vbitrate,
         chk_mic,
@@ -654,6 +736,8 @@ pub fn show_settings_window(
         btn_req,
         req_hwnd: None,
         pulse_tick: 0,
+        card1_rect,
+        card2_rect,
     });
     let state_ptr = Box::into_raw(state);
     unsafe {
@@ -666,7 +750,7 @@ pub fn show_settings_window(
     *existing_hwnd = Some(hwnd);
 }
 
-/// Opens (or brings to front) the standalone Requirements Diagnostic window and runs a live scan.
+/// Opens (or brings to front) the clean, minimal Requirements window (only `OK` / `FALTA`).
 pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: PathBuf) {
     if let Some(hwnd) = *existing_hwnd {
         if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -689,7 +773,6 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
         lpfnWndProc: Some(req_wnd_proc),
         hInstance: hinst.into(),
         hCursor: cursor,
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
         lpszClassName: class_name,
         ..Default::default()
     };
@@ -697,17 +780,20 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
         let _ = RegisterClassW(&wc);
     }
 
+    let dpi = query_system_dpi();
+    let s = |px: i32| scale_px(px, dpi);
+
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             Default::default(),
             class_name,
-            w!("ClipAsh — Diagnóstico de Requisitos del PC"),
+            w!("ClipAsh — Requisitos"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            660,
-            500,
+            s(560),
+            s(440),
             None,
             None,
             Some(hinst.into()),
@@ -716,20 +802,23 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
     }) else {
         return;
     };
+    apply_dark_wine_titlebar(hwnd);
 
-    let font_regular = create_ui_font("Segoe UI", 16, FW_NORMAL.0 as i32);
-    let font_bold = create_ui_font("Segoe UI", 17, FW_BOLD.0 as i32);
-    let font_mono = create_ui_font("Consolas", 14, FW_NORMAL.0 as i32);
+    let brush_bg = unsafe { CreateSolidBrush(BG_WINDOW) };
+    let brush_input = unsafe { CreateSolidBrush(BG_CARD) };
+    let font_regular = create_ui_font("Segoe UI", s(15), FW_SEMIBOLD.0 as i32);
+    let font_bold = create_ui_font("Segoe UI", s(17), FW_BOLD.0 as i32);
+    let font_mono = create_ui_font("Consolas", s(15), FW_NORMAL.0 as i32);
 
     let lbl_status = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Analizando tu PC...",
+        "Analizando...",
         0,
-        18,
-        14,
-        610,
-        26,
+        s(20),
+        s(14),
+        s(504),
+        s(26),
         0,
     );
 
@@ -743,44 +832,29 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
             | WS_VSCROLL.0
             | WS_BORDER.0
             | WS_TABSTOP.0,
-        18,
-        46,
-        610,
-        356,
+        s(20),
+        s(46),
+        s(504),
+        s(290),
         ID_REQ_EDT_REPORT,
     );
 
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
         "Re-Analizar",
-        (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-        18,
-        414,
-        130,
-        32,
+        s(20),
+        s(350),
+        s(146),
+        s(36),
         ID_REQ_BTN_RESCAN,
     );
-    let _ = create_ctrl(
+    let _ = create_owner_btn(
         hwnd,
-        w!("BUTTON"),
-        "Copiar Reporte",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        158,
-        414,
-        135,
-        32,
-        ID_REQ_BTN_COPY,
-    );
-    let _ = create_ctrl(
-        hwnd,
-        w!("BUTTON"),
         "Cerrar",
-        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        518,
-        414,
-        110,
-        32,
+        s(404),
+        s(350),
+        s(120),
+        s(36),
         ID_REQ_BTN_CLOSE,
     );
 
@@ -806,6 +880,8 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
 
     let state = Box::new(RequirementsDialogState {
         output_dir,
+        brush_bg,
+        brush_input,
         font_regular,
         font_bold,
         font_mono,
@@ -832,29 +908,16 @@ fn refresh_requirements_dialog(hwnd: HWND) {
     let st = unsafe { &mut *ptr };
     st.scan_count += 1;
 
-    set_window_text(st.lbl_status, "Analizando hardware, encoders y audio...");
+    set_window_text(st.lbl_status, "Analizando...");
     let report = run_requirements_scan(&st.output_dir);
-
-    let badge = if report.missing_count > 0 {
-        format!(
-            "[!] Faltan {} requisito(s) obligatorio(s) · Análisis #{}",
-            report.missing_count, st.scan_count
-        )
-    } else if report.warning_count > 0 {
-        format!(
-            "[OK] Listo para grabar ({} aviso(s) opcional(es)) · Análisis #{}",
-            report.warning_count, st.scan_count
-        )
+    let faltan = report.missing_count + report.warning_count;
+    let badge = if faltan == 0 {
+        format!("Requisitos: TODO OK  (#{})", st.scan_count)
     } else {
-        format!(
-            "[OK] Todo instalado y listo al 100% · Análisis #{}",
-            st.scan_count
-        )
+        format!("Requisitos: FALTA ({faltan})  (#{})", st.scan_count)
     };
     set_window_text(st.lbl_status, &badge);
     set_window_text(st.edt_report, &report.format_crlf());
-
-    let _ = CheckStatus::Ok;
 }
 
 unsafe extern "system" fn req_wnd_proc(
@@ -864,40 +927,64 @@ unsafe extern "system" fn req_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RequirementsDialogState;
+        WM_PAINT => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RequirementsDialogState;
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
             if !ptr.is_null() {
                 let st = &*ptr;
-                match id {
-                    ID_REQ_BTN_RESCAN => refresh_requirements_dialog(hwnd),
-                    ID_REQ_BTN_COPY => {
-                        let _ = SendMessageW(
-                            st.edt_report,
-                            EM_SETSEL,
-                            Some(WPARAM(0)),
-                            Some(LPARAM(-1)),
-                        );
-                        let _ =
-                            SendMessageW(st.edt_report, WM_COPY, Some(WPARAM(0)), Some(LPARAM(0)));
-                        let _ = SendMessageW(
-                            st.edt_report,
-                            EM_SETSEL,
-                            Some(WPARAM(0)),
-                            Some(LPARAM(0)),
-                        );
-                        show_msg(
-                            hwnd,
-                            "ClipAsh — Requisitos",
-                            "Reporte copiado al portapapeles.",
-                            false,
-                        );
-                    }
-                    ID_REQ_BTN_CLOSE => {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    _ => {}
+                let _ = FillRect(hdc, &ps.rcPaint, st.brush_bg);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RequirementsDialogState;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let hdc = HDC(wparam.0 as *mut _);
+                let ctrl = HWND(lparam.0 as *mut _);
+                let _ = SetTextColor(hdc, TEXT_PRIMARY);
+                if ctrl == st.edt_report {
+                    let _ = SetBkColor(hdc, BG_CARD);
+                    return LRESULT(st.brush_input.0 as isize);
                 }
+                let _ = SetBkColor(hdc, BG_WINDOW);
+                return LRESULT(st.brush_bg.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RequirementsDialogState;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let hdc = HDC(wparam.0 as *mut _);
+                let _ = SetTextColor(hdc, TEXT_PRIMARY);
+                let _ = SetBkColor(hdc, BG_CARD);
+                return LRESULT(st.brush_input.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RequirementsDialogState;
+            let dis_ptr = lparam.0 as *const DRAWITEMSTRUCT;
+            if !ptr.is_null() && !dis_ptr.is_null() {
+                let st = &*ptr;
+                let dis = &*dis_ptr;
+                let is_primary = wparam.0 == ID_REQ_BTN_RESCAN;
+                draw_wine_button(dis, st.font_regular, BG_WINDOW, is_primary, false);
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            match id {
+                ID_REQ_BTN_RESCAN => refresh_requirements_dialog(hwnd),
+                ID_REQ_BTN_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -909,6 +996,11 @@ unsafe extern "system" fn req_wnd_proc(
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut RequirementsDialogState;
             if !ptr.is_null() {
                 let st = Box::from_raw(ptr);
+                for b in [st.brush_bg, st.brush_input] {
+                    if !b.is_invalid() {
+                        let _ = DeleteObject(b.into());
+                    }
+                }
                 for f in [st.font_regular, st.font_bold, st.font_mono] {
                     if !f.is_invalid() {
                         let _ = DeleteObject(f.into());
@@ -938,6 +1030,80 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_PAINT => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsPanelState;
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let _ = FillRect(hdc, &ps.rcPaint, st.brush_bg);
+                let pen = CreatePen(PS_SOLID, 1, BORDER_CARD);
+                let old_brush = SelectObject(hdc, st.brush_card.into());
+                let old_pen = SelectObject(hdc, pen.into());
+                let r = scale_px(10, st.dpi);
+                let _ = RoundRect(
+                    hdc,
+                    st.card1_rect.left,
+                    st.card1_rect.top,
+                    st.card1_rect.right,
+                    st.card1_rect.bottom,
+                    r,
+                    r,
+                );
+                let _ = RoundRect(
+                    hdc,
+                    st.card2_rect.left,
+                    st.card2_rect.top,
+                    st.card2_rect.right,
+                    st.card2_rect.bottom,
+                    r,
+                    r,
+                );
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+                let _ = DeleteObject(pen.into());
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsPanelState;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let hdc = HDC(wparam.0 as *mut _);
+                let ctrl = HWND(lparam.0 as *mut _);
+                let mut rc = RECT::default();
+                let in_card = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(ctrl, &mut rc)
+                    .is_ok()
+                    && {
+                        let mut pt = windows::Win32::Foundation::POINT {
+                            x: rc.left,
+                            y: rc.top,
+                        };
+                        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                        pt.y >= st.card1_rect.top && pt.y <= st.card2_rect.bottom
+                    };
+                let _ = SetTextColor(hdc, if in_card { TEXT_PRIMARY } else { TEXT_SUBTLE });
+                if in_card {
+                    let _ = SetBkColor(hdc, BG_CARD);
+                    return LRESULT(st.brush_card.0 as isize);
+                }
+                let _ = SetBkColor(hdc, BG_WINDOW);
+                return LRESULT(st.brush_bg.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsPanelState;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let hdc = HDC(wparam.0 as *mut _);
+                let _ = SetTextColor(hdc, TEXT_PRIMARY);
+                let _ = SetBkColor(hdc, BG_INPUT);
+                return LRESULT(st.brush_input.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_TIMER if wparam.0 == ID_TIMER_PULSE => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsPanelState;
             if !ptr.is_null() {
@@ -947,13 +1113,22 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_DRAWITEM if wparam.0 == ID_BTN_REQUIREMENTS => {
+        WM_DRAWITEM => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsPanelState;
             let dis_ptr = lparam.0 as *const DRAWITEMSTRUCT;
             if !ptr.is_null() && !dis_ptr.is_null() {
                 let st = &*ptr;
                 let dis = &*dis_ptr;
-                draw_pulsing_requirements_button(dis, st.pulse_tick, st.font_bold);
+                if wparam.0 == ID_BTN_REQUIREMENTS {
+                    draw_pulsing_requirements_button(dis, st.pulse_tick, st.font_semibold);
+                } else {
+                    let on_window_bg = matches!(wparam.0, ID_BTN_APPLY | ID_BTN_HIDE);
+                    let parent_bg = if on_window_bg { BG_WINDOW } else { BG_CARD };
+                    let is_primary = matches!(wparam.0, ID_BTN_SAVE_CLIP | ID_BTN_APPLY)
+                        || (wparam.0 == ID_BTN_PICK_HOTKEY && st.capturing_hotkey);
+                    let highlight = wparam.0 == ID_BTN_PICK_HOTKEY && st.capturing_hotkey;
+                    draw_wine_button(dis, st.font_semibold, parent_bg, is_primary, highlight);
+                }
                 return LRESULT(1);
             }
             LRESULT(0)
@@ -975,6 +1150,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 &format_hotkey_button_label(&st.current_hotkey),
                             );
                         }
+                        let _ = InvalidateRect(Some(st.btn_hotkey), None, false);
                     }
                     ID_BTN_DUR_15 => {
                         set_window_text(st.edt_duration, "15");
@@ -991,8 +1167,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     ID_CHK_MIC | ID_CHK_FREEZE => {
                         let _ = save_form_to_config(hwnd, st, true);
                     }
-                    ID_CMB_MODE | ID_CMB_FPS | ID_CMB_CODEC => {
-                        // CBN_SELCHANGE == 1 in high word of wParam.
+                    ID_CMB_MODE | ID_CMB_FPS | ID_CMB_QUALITY | ID_CMB_CODEC => {
                         if ((wparam.0 >> 16) & 0xFFFF) == 1 {
                             let _ = save_form_to_config(hwnd, st, true);
                         }
@@ -1058,17 +1233,66 @@ unsafe extern "system" fn settings_wnd_proc(
                         let _ = DestroyWindow(rh);
                     }
                 }
-                if !st.font_regular.is_invalid() {
-                    let _ = DeleteObject(st.font_regular.into());
+                for b in [st.brush_bg, st.brush_card, st.brush_input] {
+                    if !b.is_invalid() {
+                        let _ = DeleteObject(b.into());
+                    }
                 }
-                if !st.font_bold.is_invalid() {
-                    let _ = DeleteObject(st.font_bold.into());
+                for f in [
+                    st.font_regular,
+                    st.font_semibold,
+                    st.font_bold,
+                    st.font_small,
+                ] {
+                    if !f.is_invalid() {
+                        let _ = DeleteObject(f.into());
+                    }
                 }
             }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Applies native Windows 11 dark-wine titlebar & burgundy border via `dwmapi!DwmSetWindowAttribute`.
+fn apply_dark_wine_titlebar(hwnd: HWND) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    let dark_mode: i32 = 1;
+    let caption = CAPTION_WINE.0;
+    let border = WINE_PRIMARY.0;
+    let text = TEXT_PRIMARY.0;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, 20, &dark_mode as *const _ as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, 35, &caption as *const _ as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const _ as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, 36, &text as *const _ as *const c_void, 4);
+    }
+}
+
+fn query_system_dpi() -> i32 {
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return 96;
+        }
+        let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+        let _ = ReleaseDC(None, hdc);
+        dpi.clamp(96, 288)
+    }
+}
+
+#[inline]
+const fn scale_px(px: i32, dpi: i32) -> i32 {
+    (px * dpi + 48) / 96
 }
 
 /// Opens the native modern Windows folder chooser (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
@@ -1158,7 +1382,7 @@ pub fn format_captured_hotkey(
     Some(parts.join("+"))
 }
 
-fn persist_single_config_update(config_path: &std::path::Path, mutate: impl FnOnce(&mut Config)) {
+fn persist_single_config_update(config_path: &Path, mutate: impl FnOnce(&mut Config)) {
     let mut cfg = fs::read_to_string(config_path)
         .ok()
         .and_then(|s| Config::from_toml_str(&s).ok())
@@ -1167,31 +1391,91 @@ fn persist_single_config_update(config_path: &std::path::Path, mutate: impl FnOn
     let _ = cfg.save_atomic(config_path);
 }
 
-/// Renders the smooth pulsing rounded "Requisitos" button using pure Win32 GDI (zero leaks).
+/// Renders a rounded dark-wine / burgundy button with crisp high-contrast white text.
+unsafe fn draw_wine_button(
+    dis: &DRAWITEMSTRUCT,
+    font: HFONT,
+    parent_bg: COLORREF,
+    is_primary: bool,
+    highlight_capture: bool,
+) {
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+
+    let clear_brush = CreateSolidBrush(parent_bg);
+    let _ = FillRect(hdc, &rc, clear_brush);
+    let _ = DeleteObject(clear_brush.into());
+
+    let (fill, border) = if highlight_capture {
+        (rgb(186, 30, 68), rgb(255, 160, 185))
+    } else if is_primary {
+        if pressed {
+            (WINE_PRIMARY_PRESSED, WINE_PRIMARY_BORDER)
+        } else {
+            (WINE_PRIMARY, WINE_PRIMARY_BORDER)
+        }
+    } else if pressed {
+        (WINE_SECONDARY_PRESSED, WINE_PRIMARY_BORDER)
+    } else {
+        (WINE_SECONDARY, WINE_SECONDARY_BORDER)
+    };
+
+    let fill_brush = CreateSolidBrush(fill);
+    let border_pen = CreatePen(PS_SOLID, 1, border);
+    let old_brush = SelectObject(hdc, fill_brush.into());
+    let old_pen = SelectObject(hdc, border_pen.into());
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+    let _ = DeleteObject(fill_brush.into());
+    let _ = DeleteObject(border_pen.into());
+
+    let text = read_window_text(dis.hwndItem);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let old_font = SelectObject(hdc, font.into());
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, TEXT_PRIMARY);
+    let mut text_rc = RECT {
+        left: rc.left + 6,
+        top: rc.top + i32::from(pressed),
+        right: rc.right - 6,
+        bottom: rc.bottom + i32::from(pressed),
+    };
+    let _ = DrawTextW(
+        hdc,
+        &mut wide,
+        &mut text_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    let _ = SelectObject(hdc, old_font);
+}
+
+/// Renders the smooth pulsing crimson / wine-red "Requisitos" button using pure Win32 GDI.
 unsafe fn draw_pulsing_requirements_button(dis: &DRAWITEMSTRUCT, tick: u32, font: HFONT) {
     let hdc = dis.hDC;
     let rc = dis.rcItem;
 
-    // Clear parent background behind rounded corners.
-    let bg_brush = HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _);
+    let bg_brush = CreateSolidBrush(BG_WINDOW);
     let _ = FillRect(hdc, &rc, bg_brush);
+    let _ = DeleteObject(bg_brush.into());
 
-    // Smooth sinusoidal pulse in [0.0, 1.0] (~1.8 s period).
     let phase = (f64::from(tick) * 0.16).sin() * 0.5 + 0.5;
     let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
 
     let (r, g, b) = if pressed {
-        (0_u8, 86_u8, 179_u8)
+        (108_u8, 12_u8, 36_u8)
     } else {
-        let r = (0.0 + phase * 25.0) as u8;
-        let g = (102.0 + phase * 62.0) as u8;
-        let b = (204.0 + phase * 51.0) as u8;
+        // Pulses smoothly between deep wine (#8A1230) and radiant crimson (#DE2A57).
+        let r = (138.0 + phase * 84.0) as u8;
+        let g = (18.0 + phase * 24.0) as u8;
+        let b = (48.0 + phase * 39.0) as u8;
         (r, g, b)
     };
     let (br, bg, bb) = (
-        (120.0 + phase * 135.0) as u8,
-        (200.0 + phase * 55.0) as u8,
         255_u8,
+        (100.0 + phase * 90.0) as u8,
+        (135.0 + phase * 80.0) as u8,
     );
 
     let inset = if phase > 0.5 && !pressed { 0 } else { 1 };
@@ -1285,6 +1569,11 @@ fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState, silent: bool) -> boo
         }
     }
 
+    base.quality_preset = match combo_get_sel(st.cmb_quality) {
+        0 => QualityPreset::DavinciGrading,
+        2 => QualityPreset::Balanced,
+        _ => QualityPreset::Ultra,
+    };
     base.fps = match combo_get_sel(st.cmb_fps) {
         0 => 30,
         2 => 120,
@@ -1375,6 +1664,21 @@ fn show_msg(hwnd: HWND, title: &str, body: &str, error: bool) {
             flags,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_owner_btn(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, id: usize) -> HWND {
+    create_ctrl(
+        parent,
+        w!("BUTTON"),
+        text,
+        (BS_OWNERDRAW as u32) | WS_TABSTOP.0,
+        x,
+        y,
+        w,
+        h,
+        id,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

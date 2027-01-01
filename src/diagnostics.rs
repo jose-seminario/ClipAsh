@@ -49,6 +49,7 @@ pub enum CheckStatus {
 pub struct RequirementCheck {
     pub name: String,
     pub status: CheckStatus,
+    #[allow(dead_code)]
     pub detail: String,
     pub how_to_fix: Option<String>,
 }
@@ -63,6 +64,7 @@ pub struct RequirementsReport {
 
 impl RequirementsReport {
     /// Short banner summary for the dialog header.
+    #[allow(dead_code)]
     pub fn summary_line(&self) -> String {
         if self.missing_count > 0 {
             format!(
@@ -79,49 +81,33 @@ impl RequirementsReport {
         }
     }
 
-    /// Formats the complete diagnostic report with CRLF line endings for Win32 `EDIT` controls.
+    /// Formats a clean, minimal list showing only each component and `OK` or `FALTA`, plus
+    /// concise one-line install instructions only for missing items.
     pub fn format_crlf(&self) -> String {
-        let mut out = String::with_capacity(2048);
-        out.push_str("=== RESUMEN ===\r\n");
-        out.push_str(&self.summary_line());
-        out.push_str("\r\n\r\n=== DETALLE POR COMPONENTE ===\r\n");
-
+        let mut out = String::with_capacity(1024);
         for c in &self.checks {
-            let tag = match c.status {
-                CheckStatus::Ok => "[  OK  ]",
-                CheckStatus::Warning => "[AVISO ]",
-                CheckStatus::Missing => "[FALTA ]",
+            let word = if c.status == CheckStatus::Ok {
+                "OK"
+            } else {
+                "FALTA"
             };
-            out.push_str(&format!("{tag} {}: {}\r\n", c.name, c.detail));
+            out.push_str(&format!("{:<38} {}\r\n", c.name, word));
         }
 
-        let actionable: Vec<&RequirementCheck> = self
+        let missing: Vec<&RequirementCheck> = self
             .checks
             .iter()
             .filter(|c| c.status != CheckStatus::Ok && c.how_to_fix.is_some())
             .collect();
 
-        if !actionable.is_empty() {
-            out.push_str("\r\n=== QUÉ FALTA Y CÓMO INSTALARLO / SOLUCIONARLO ===\r\n");
-            for (i, c) in actionable.iter().enumerate() {
-                let kind = if c.status == CheckStatus::Missing {
-                    "OBLIGATORIO"
-                } else {
-                    "OPCIONAL / AVISO"
-                };
-                out.push_str(&format!("\r\n{}) {} ({kind}):\r\n", i + 1, c.name));
+        if !missing.is_empty() {
+            out.push_str("\r\n--- Cómo instalar / activar lo que falta ---\r\n");
+            for c in missing {
                 if let Some(fix) = &c.how_to_fix {
-                    for line in fix.lines() {
-                        out.push_str("   ");
-                        out.push_str(line);
-                        out.push_str("\r\n");
-                    }
+                    let single_line = fix.replace('\n', " | ");
+                    out.push_str(&format!("• {}: {}\r\n", c.name, single_line));
                 }
             }
-        } else {
-            out.push_str(
-                "\r\nNo necesitas instalar nada adicional. Pulsa Re-Analizar si cambias monitor, GPU o drivers.\r\n",
-            );
         }
 
         out
@@ -563,9 +549,10 @@ mod tests {
             warning_count: 1,
         };
         let txt = rep.format_crlf();
-        assert!(txt.contains("LISTO PARA GRABAR"));
-        assert!(txt.contains("[  OK  ] GPU: RTX OK"));
-        assert!(txt.contains("[AVISO ] FFmpeg: No encontrado"));
+        assert!(txt.contains("GPU"));
+        assert!(txt.contains("OK"));
+        assert!(txt.contains("FFmpeg"));
+        assert!(txt.contains("FALTA"));
         assert!(txt.contains("winget install Gyan.FFmpeg"));
     }
 
