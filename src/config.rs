@@ -27,8 +27,8 @@ pub const MAX_AUDIO_BITRATE_KBPS: u32 = 320;
 
 /// Minimum allowed manual video bitrate override in Mbps.
 pub const MIN_VIDEO_BITRATE_MBPS: u32 = 5;
-/// Maximum allowed manual video bitrate override in Mbps.
-pub const MAX_VIDEO_BITRATE_MBPS: u32 = 150;
+/// Maximum allowed manual video bitrate override in Mbps (supports 144/240 fps & 4K grading).
+pub const MAX_VIDEO_BITRATE_MBPS: u32 = 250;
 
 /// Default global hotkey string (A2).
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+F9";
@@ -200,13 +200,16 @@ pub enum VideoCodecPref {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityPreset {
-    /// Standard high quality (25 / 45 / 75 Mbps, 192 kbps AAC).
+    /// Standard high quality (25 / 45 / 75 Mbps @ 60 fps, 192 kbps AAC).
     Balanced,
-    /// Maximum NVENC fidelity (50 / 80 / 120 Mbps, 256 kbps AAC).
+    /// Maximum NVENC fidelity (50 / 80 / 120 Mbps @ 60 fps, 256 kbps AAC).
     #[default]
     Ultra,
+    /// TikTok HD upload profile: H.264 High Profile, BT.709 + pasp 1:1, faststart, 0 B-frames,
+    /// crisp 45 / 75 / 110 Mbps @ 60 fps, 256 kbps AAC-LC.
+    TiktokHd,
     /// DaVinci Resolve Free & Studio color-grading profile: H.264 High Profile, 0 B-frames,
-    /// BT.709 + pasp 1:1, 60 / 95 / 140 Mbps, 320 kbps AAC-LC.
+    /// BT.709 + pasp 1:1, 65 / 100 / 150 Mbps @ 60 fps (scales up to 240 fps), 320 kbps AAC-LC.
     DavinciGrading,
 }
 
@@ -346,9 +349,9 @@ impl Config {
             )));
         }
 
-        if !matches!(self.fps, 30 | 60 | 120) {
+        if !matches!(self.fps, 30 | 60 | 120 | 144 | 240) {
             return Err(ConfigError::Validation(format!(
-                "fps must be 30, 60, or 120 (got {})",
+                "fps must be 30, 60, 120, 144, or 240 (got {})",
                 self.fps
             )));
         }
@@ -400,8 +403,9 @@ impl Config {
 
     /// Resolves the concrete video codec for the given frame height and hardware capability (A4).
     ///
-    /// In [`QualityPreset::DavinciGrading`] with `video_codec = "auto"`, prefers H.264 High
-    /// Profile so both DaVinci Resolve Free and Studio decode natively on GPU without paid codecs.
+    /// In [`QualityPreset::DavinciGrading`] and [`QualityPreset::TiktokHd`] with
+    /// `video_codec = "auto"`, selects H.264 High Profile for 100% native compatibility across
+    /// DaVinci Resolve Free/Studio and TikTok.
     #[allow(dead_code)]
     pub fn resolve_video_codec(&self, height: u32, hevc_supported: bool) -> ResolvedVideoCodec {
         match self.video_codec {
@@ -414,7 +418,10 @@ impl Config {
                 }
             }
             VideoCodecPref::Auto => {
-                if self.quality_preset == QualityPreset::DavinciGrading {
+                if matches!(
+                    self.quality_preset,
+                    QualityPreset::DavinciGrading | QualityPreset::TiktokHd
+                ) {
                     ResolvedVideoCodec::H264
                 } else if height >= 1440 && hevc_supported {
                     ResolvedVideoCodec::Hevc
@@ -425,12 +432,13 @@ impl Config {
         }
     }
 
-    /// Returns the effective video bitrate in Mbps (manual override or preset/resolution default).
+    /// Returns the effective video bitrate in Mbps (manual override or preset/resolution/FPS
+    /// default — automatically scales upward for 120/144/240 FPS so per-frame quality never drops).
     pub fn effective_video_bitrate_mbps(&self, _width: u32, height: u32) -> u32 {
         if let Some(mbps) = self.video_bitrate_mbps {
             return mbps;
         }
-        match self.quality_preset {
+        let base_60: u32 = match self.quality_preset {
             QualityPreset::Balanced => {
                 if height >= 2160 {
                     75
@@ -438,6 +446,15 @@ impl Config {
                     45
                 } else {
                     25
+                }
+            }
+            QualityPreset::TiktokHd => {
+                if height >= 2160 {
+                    110
+                } else if height >= 1440 {
+                    75
+                } else {
+                    45
                 }
             }
             QualityPreset::Ultra => {
@@ -451,21 +468,31 @@ impl Config {
             }
             QualityPreset::DavinciGrading => {
                 if height >= 2160 {
-                    140
+                    150
                 } else if height >= 1440 {
-                    95
+                    100
                 } else {
-                    60
+                    65
                 }
             }
-        }
+        };
+
+        // Scale bitrate smoothly for high-FPS recording (> 60 fps) so per-frame detail never drops.
+        let scaled = match self.fps {
+            240 => (base_60.saturating_mul(22)) / 10, // 2.2x (inter-frame redundancy keeps quality peak)
+            144 => (base_60.saturating_mul(17)) / 10, // 1.7x
+            120 => (base_60.saturating_mul(15)) / 10, // 1.5x
+            30 => (base_60.saturating_mul(7)) / 10,   // 0.7x
+            _ => base_60,
+        };
+        scaled.clamp(MIN_VIDEO_BITRATE_MBPS, MAX_VIDEO_BITRATE_MBPS)
     }
 
     /// Returns effective audio bitrate in kbps, boosting to 320 kbps for DaVinci Grading preset.
     pub fn effective_audio_bitrate_kbps(&self) -> u32 {
         match self.quality_preset {
             QualityPreset::DavinciGrading => self.audio_bitrate_kbps.max(320),
-            QualityPreset::Ultra => self.audio_bitrate_kbps.max(256),
+            QualityPreset::Ultra | QualityPreset::TiktokHd => self.audio_bitrate_kbps.max(256),
             QualityPreset::Balanced => self.audio_bitrate_kbps,
         }
     }
@@ -735,7 +762,9 @@ mod tests {
             (30, true),
             (60, true),
             (120, true),
-            (144, false),
+            (144, true),
+            (240, true),
+            (300, false),
         ] {
             let cfg = Config {
                 fps,

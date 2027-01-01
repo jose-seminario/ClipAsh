@@ -489,18 +489,20 @@ pub fn show_settings_window(
         s(208),
         s(302),
         s(340),
-        s(140),
+        s(180),
         ID_CMB_QUALITY,
     );
     combo_add(cmb_quality, "DaVinci Resolve (Color Grading · Máx)");
+    combo_add(cmb_quality, "TikTok HD (Subida Directa · Nitidez)");
     combo_add(cmb_quality, "Ultra (Máxima Calidad · 50–120 Mbps)");
     combo_add(cmb_quality, "Equilibrado (25–75 Mbps)");
     combo_set_sel(
         cmb_quality,
         match cfg.quality_preset {
             QualityPreset::DavinciGrading => 0,
-            QualityPreset::Ultra => 1,
-            QualityPreset::Balanced => 2,
+            QualityPreset::TiktokHd => 1,
+            QualityPreset::Ultra => 2,
+            QualityPreset::Balanced => 3,
         },
     );
 
@@ -524,17 +526,21 @@ pub fn show_settings_window(
         s(208),
         s(340),
         s(94),
-        s(120),
+        s(180),
         ID_CMB_FPS,
     );
     combo_add(cmb_fps, "30 FPS");
     combo_add(cmb_fps, "60 FPS");
     combo_add(cmb_fps, "120 FPS");
+    combo_add(cmb_fps, "144 FPS");
+    combo_add(cmb_fps, "240 FPS");
     combo_set_sel(
         cmb_fps,
         match cfg.fps {
             30 => 0,
             120 => 2,
+            144 => 3,
+            240 => 4,
             _ => 1,
         },
     );
@@ -650,7 +656,7 @@ pub fn show_settings_window(
     let lbl_tip = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "DaVinci Resolve: H.264 High · 0 B-frames · BT.709 · 60–140 Mbps · AAC 320 kbps.",
+        "TikTok: usa 60 FPS · DaVinci slow-mo/filtros: 60–240 FPS (bitrate auto escala).",
         0,
         s(32),
         s(476),
@@ -1571,12 +1577,15 @@ fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState, silent: bool) -> boo
 
     base.quality_preset = match combo_get_sel(st.cmb_quality) {
         0 => QualityPreset::DavinciGrading,
-        2 => QualityPreset::Balanced,
+        1 => QualityPreset::TiktokHd,
+        3 => QualityPreset::Balanced,
         _ => QualityPreset::Ultra,
     };
     base.fps = match combo_get_sel(st.cmb_fps) {
         0 => 30,
         2 => 120,
+        3 => 144,
+        4 => 240,
         _ => 60,
     };
     base.video_codec = match combo_get_sel(st.cmb_codec) {

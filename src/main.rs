@@ -29,7 +29,7 @@ use encode::mf_audio::MfAacEncoder;
 use encode::mf_video::MfVideoEncoder;
 use encode::{EncoderProfileCache, MfSession};
 use hotkey::HotkeyHandle;
-use muxer::{enforce_disk_quota, write_mp4_atomic};
+use muxer::{enforce_disk_quota, next_sequential_clip_path, write_mp4_atomic};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -73,7 +73,15 @@ fn main() -> Result<()> {
             let codec_override = args.get(4).map(String::as_str);
             let backend_pref = parse_backend_pref(args.get(5).map(String::as_str));
             let record_mic = args.get(6).map(String::as_str) == Some("mic");
-            return run_diag_record(secs, out_path, codec_override, backend_pref, record_mic);
+            let fps_override: Option<u32> = args.get(7).and_then(|s| s.parse().ok());
+            return run_diag_record(
+                secs,
+                out_path,
+                codec_override,
+                backend_pref,
+                record_mic,
+                fps_override,
+            );
         }
         Some("--probe-priming") => return run_probe_priming(),
         Some("--sync-test") => {
@@ -493,12 +501,16 @@ fn run_diag_record(
     codec_override: Option<&str>,
     backend_pref: BackendPreference,
     record_mic_override: bool,
+    fps_override: Option<u32>,
 ) -> Result<()> {
     let clock = MasterClock::new()?;
     let (mut cfg, _) = load_or_create_config();
     cfg.clip_duration_secs = (secs as u32).clamp(5, 120);
     if record_mic_override {
         cfg.record_mic = true;
+    }
+    if let Some(fps) = fps_override {
+        cfg.fps = fps;
     }
     match codec_override {
         Some("hevc") => cfg.video_codec = VideoCodecPref::Hevc,
@@ -585,7 +597,14 @@ fn run_sync_test(secs: u64, out_path: PathBuf, backend_pref: BackendPreference) 
     let stim_handle = sync_harness::spawn_stimulus_window(secs + 1, clock, Arc::clone(&stim_done));
     thread::sleep(Duration::from_millis(300));
 
-    let rec_res = run_diag_record(secs, out_path.clone(), Some("h264"), backend_pref, false);
+    let rec_res = run_diag_record(
+        secs,
+        out_path.clone(),
+        Some("h264"),
+        backend_pref,
+        false,
+        None,
+    );
     stim_done.store(true, Ordering::Release);
     let _ = stim_handle.join();
     rec_res?;
@@ -658,10 +677,11 @@ fn capture_pipeline_loop(
             MonitorTarget::Auto => Some(detected_monitor_idx.load(Ordering::Acquire)),
             MonitorTarget::Index(i) => Some(i),
         };
-        let frame_period_hns = HNS_PER_SEC / i64::from(cfg.fps.max(1));
+        let mut active_fps = cfg.fps.max(1);
+        let mut frame_period_hns = HNS_PER_SEC / i64::from(active_fps);
 
         let mut cap =
-            match CaptureBackend::open(backend_pref, os_build, monitor_idx, cfg.fps, &clock) {
+            match CaptureBackend::open(backend_pref, os_build, monitor_idx, active_fps, &clock) {
                 Ok(c) => c,
                 Err(CaptureError::HdrNotSupported(fmt)) => {
                     log_line(&format!("HDR detected at init: {fmt:?}"));
@@ -723,18 +743,98 @@ fn capture_pipeline_loop(
             codec,
             cap.width(),
             cap.height(),
-            cfg.fps,
+            active_fps,
             bitrate_bps,
         ) {
-            Ok(e) => {
-                let vc = e.track_config();
-                log_line(&format!(
-                    "MfVideoEncoder::new OK (initial headers: vps={} sps={} pps={})",
-                    vc.vps_list.len(),
-                    vc.sps_list.len(),
-                    vc.pps_list.len()
-                ));
-                e
+            Ok(e) => e,
+            Err(first_err) if active_fps > 120 => {
+                // Graceful fallback for older GPUs whose H.264/HEVC level rejects 144/240 FPS.
+                let alt_codec = if codec == VideoCodec::H264 && hevc_supported {
+                    Some(VideoCodec::Hevc)
+                } else {
+                    None
+                };
+                if let Some(alt) = alt_codec {
+                    if let Ok(e) = MfVideoEncoder::new(
+                        cap.device(),
+                        alt,
+                        cap.width(),
+                        cap.height(),
+                        active_fps,
+                        bitrate_bps,
+                    ) {
+                        log_line(&format!(
+                            "MfVideoEncoder::new fallback {codec:?}->{alt:?} @ {active_fps}fps OK (orig err: {first_err})"
+                        ));
+                        e
+                    } else {
+                        active_fps = 120;
+                        frame_period_hns = HNS_PER_SEC / i64::from(active_fps);
+                        match MfVideoEncoder::new(
+                            cap.device(),
+                            codec,
+                            cap.width(),
+                            cap.height(),
+                            active_fps,
+                            bitrate_bps,
+                        ) {
+                            Ok(e) => {
+                                log_line(&format!(
+                                    "MfVideoEncoder::new fallback to 120 FPS OK (orig err: {first_err})"
+                                ));
+                                notifier.notify(
+                                    "ClipAsh — FPS ajustados",
+                                    "Tu GPU no soporta el encoder a estos FPS; se ajustó a 120 FPS sin perder calidad.",
+                                    false,
+                                );
+                                e
+                            }
+                            Err(e) => {
+                                log_line(&format!("MfVideoEncoder::new failed: {e}"));
+                                notifier.notify(
+                                    "Clipash — Encoder",
+                                    &format!("Falló encoder: {e}"),
+                                    true,
+                                );
+                                thread::sleep(Duration::from_secs(2));
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    active_fps = 120;
+                    frame_period_hns = HNS_PER_SEC / i64::from(active_fps);
+                    match MfVideoEncoder::new(
+                        cap.device(),
+                        codec,
+                        cap.width(),
+                        cap.height(),
+                        active_fps,
+                        bitrate_bps,
+                    ) {
+                        Ok(e) => {
+                            log_line(&format!(
+                                "MfVideoEncoder::new fallback to 120 FPS OK (orig err: {first_err})"
+                            ));
+                            notifier.notify(
+                                "ClipAsh — FPS ajustados",
+                                "Tu GPU no soporta el encoder a estos FPS; se ajustó a 120 FPS sin perder calidad.",
+                                false,
+                            );
+                            e
+                        }
+                        Err(e) => {
+                            log_line(&format!("MfVideoEncoder::new failed: {e}"));
+                            notifier.notify(
+                                "Clipash — Encoder",
+                                &format!("Falló encoder: {e}"),
+                                true,
+                            );
+                            thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 log_line(&format!("MfVideoEncoder::new failed: {e}"));
@@ -743,6 +843,15 @@ fn capture_pipeline_loop(
                 continue;
             }
         };
+        {
+            let vc = v_enc.track_config();
+            log_line(&format!(
+                "MfVideoEncoder::new OK (fps={active_fps} initial headers: vps={} sps={} pps={})",
+                vc.vps_list.len(),
+                vc.sps_list.len(),
+                vc.pps_list.len()
+            ));
+        }
 
         // Audio setup (Game loopback + optional Mic) with cached AAC priming (B3).
         let a_key = EncoderProfileCache::audio_key(os_build, 48_000, 2);
@@ -995,16 +1104,7 @@ fn muxer_worker(
         } else {
             req.output_dir.join(&slug)
         };
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let filename = format!("clip_{ts}_{slug}.mp4");
-        let mut dest = game_dir.join(&filename);
-        let mut counter = 1_u32;
-        while dest.exists() {
-            dest = game_dir.join(format!("clip_{ts}_{slug}_{counter:02}.mp4"));
-            counter += 1;
-        }
+        let (dest, filename) = next_sequential_clip_path(&game_dir);
 
         match write_mp4_atomic(&dest, &req.outcome.snapshot) {
             Ok(stats) => {

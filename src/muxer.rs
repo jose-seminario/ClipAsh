@@ -256,7 +256,10 @@ pub fn enforce_disk_quota(output_dir: &Path, max_quota_gb: u64, incoming_bytes: 
             if meta.is_file() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("clip_") && name_str.ends_with(".mp4") {
+                let lower = name_str.to_ascii_lowercase();
+                if (lower.starts_with("clip_") || lower.starts_with("clip numero "))
+                    && lower.ends_with(".mp4")
+                {
                     let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                     clips.push((mtime, meta.len(), path));
                 }
@@ -286,6 +289,40 @@ pub fn enforce_disk_quota(output_dir: &Path, max_quota_gb: u64, incoming_bytes: 
         if fs::remove_file(to_long_path(&path)).is_ok() {
             total = total.saturating_sub(len);
         }
+    }
+}
+
+/// Computes the next persistent sequential clip path inside `dir`:
+/// `Clip numero 1.mp4`, `Clip numero 2.mp4`, `Clip numero 3.mp4`, ...
+///
+/// Scans existing files so numbering survives app restarts and PC reboots without ever
+/// overwriting earlier clips.
+pub fn next_sequential_clip_path(dir: &Path) -> (PathBuf, String) {
+    let mut max_num: u64 = 0;
+    if let Ok(entries) = fs::read_dir(to_long_path(dir)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            let lower = s.to_ascii_lowercase();
+            if let Some(rest) = lower
+                .strip_prefix("clip numero ")
+                .and_then(|r| r.strip_suffix(".mp4"))
+            {
+                if let Ok(n) = rest.trim().parse::<u64>() {
+                    max_num = max_num.max(n);
+                }
+            }
+        }
+    }
+
+    let mut next = max_num.saturating_add(1);
+    loop {
+        let filename = format!("Clip numero {next}.mp4");
+        let candidate = dir.join(&filename);
+        if !candidate.exists() {
+            return (candidate, filename);
+        }
+        next = next.saturating_add(1);
     }
 }
 
@@ -1472,6 +1509,28 @@ mod tests {
         assert!(!old_clip.exists(), "oldest clip should be pruned");
         assert!(mid_clip.exists(), "newer clip should remain");
         assert!(user_note.exists(), "non-clip files must never be touched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequential_clip_numbering_increments_persistently() {
+        let dir = std::env::temp_dir().join(format!("clipash_seq_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (p1, n1) = next_sequential_clip_path(&dir);
+        assert_eq!(n1, "Clip numero 1.mp4");
+        fs::write(&p1, b"1").unwrap();
+
+        let (p2, n2) = next_sequential_clip_path(&dir);
+        assert_eq!(n2, "Clip numero 2.mp4");
+        fs::write(&p2, b"2").unwrap();
+
+        // Even if Clip numero 1 is deleted, numbering advances to 3 without collisions.
+        fs::remove_file(&p1).unwrap();
+        let (_, n3) = next_sequential_clip_path(&dir);
+        assert_eq!(n3, "Clip numero 3.mp4");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
