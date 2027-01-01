@@ -976,16 +976,32 @@ unsafe extern "system" fn settings_wnd_proc(
                             );
                         }
                     }
-                    ID_BTN_DUR_15 => set_window_text(st.edt_duration, "15"),
-                    ID_BTN_DUR_30 => set_window_text(st.edt_duration, "30"),
-                    ID_BTN_DUR_60 => set_window_text(st.edt_duration, "60"),
+                    ID_BTN_DUR_15 => {
+                        set_window_text(st.edt_duration, "15");
+                        let _ = save_form_to_config(hwnd, st, true);
+                    }
+                    ID_BTN_DUR_30 => {
+                        set_window_text(st.edt_duration, "30");
+                        let _ = save_form_to_config(hwnd, st, true);
+                    }
+                    ID_BTN_DUR_60 => {
+                        set_window_text(st.edt_duration, "60");
+                        let _ = save_form_to_config(hwnd, st, true);
+                    }
+                    ID_CHK_MIC | ID_CHK_FREEZE => {
+                        let _ = save_form_to_config(hwnd, st, true);
+                    }
+                    ID_CMB_MODE | ID_CMB_FPS | ID_CMB_CODEC => {
+                        // CBN_SELCHANGE == 1 in high word of wParam.
+                        if ((wparam.0 >> 16) & 0xFFFF) == 1 {
+                            let _ = save_form_to_config(hwnd, st, true);
+                        }
+                    }
                     ID_BTN_BROWSE_DIR => {
                         if let Some(chosen) = pick_folder_dialog(hwnd) {
                             let display = chosen.to_string_lossy().to_string();
                             set_window_text(st.edt_outdir, &display);
-                            persist_single_config_update(&st.config_path, |cfg| {
-                                cfg.output_dir = chosen.clone();
-                            });
+                            let _ = save_form_to_config(hwnd, st, true);
                         }
                     }
                     ID_BTN_SAVE_CLIP => {
@@ -1013,9 +1029,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         show_requirements_window(&mut st.req_hwnd, out_dir);
                     }
                     ID_BTN_APPLY => {
-                        save_form_to_config(hwnd, st);
+                        let _ = save_form_to_config(hwnd, st, false);
                     }
                     ID_BTN_HIDE => {
+                        let _ = save_form_to_config(hwnd, st, true);
                         let _ = DestroyWindow(hwnd);
                     }
                     _ => {}
@@ -1024,6 +1041,10 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsPanelState;
+            if !ptr.is_null() {
+                let _ = save_form_to_config(hwnd, &*ptr, true);
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1137,20 +1158,13 @@ pub fn format_captured_hotkey(
     Some(parts.join("+"))
 }
 
-fn persist_single_config_update(config_path: &PathBuf, mutate: impl FnOnce(&mut Config)) {
+fn persist_single_config_update(config_path: &std::path::Path, mutate: impl FnOnce(&mut Config)) {
     let mut cfg = fs::read_to_string(config_path)
         .ok()
         .and_then(|s| Config::from_toml_str(&s).ok())
         .unwrap_or_default();
     mutate(&mut cfg);
-    if cfg.validate().is_ok() {
-        if let Some(parent) = config_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(s) = toml::to_string_pretty(&cfg) {
-            let _ = fs::write(config_path, s);
-        }
-    }
+    let _ = cfg.save_atomic(config_path);
 }
 
 /// Renders the smooth pulsing rounded "Requisitos" button using pure Win32 GDI (zero leaks).
@@ -1242,7 +1256,7 @@ fn resolve_panel_dir(raw: &str) -> PathBuf {
     p
 }
 
-fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState) {
+fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState, silent: bool) -> bool {
     let mut base = fs::read_to_string(&st.config_path)
         .ok()
         .and_then(|s| Config::from_toml_str(&s).ok())
@@ -1259,13 +1273,15 @@ fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState) {
     match dur_txt.trim().parse::<u32>() {
         Ok(d) => base.clip_duration_secs = d,
         Err(_) => {
-            show_msg(
-                hwnd,
-                "ClipAsh — Error",
-                "La duración debe ser un número entre 5 y 120 segundos.",
-                true,
-            );
-            return;
+            if !silent {
+                show_msg(
+                    hwnd,
+                    "ClipAsh — Error",
+                    "La duración debe ser un número entre 5 y 120 segundos.",
+                    true,
+                );
+            }
+            return false;
         }
     }
 
@@ -1287,13 +1303,15 @@ fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState) {
         match vbit_txt.trim().parse::<u32>() {
             Ok(mbps) => base.video_bitrate_mbps = Some(mbps),
             Err(_) => {
-                show_msg(
-                    hwnd,
-                    "ClipAsh — Error",
-                    "El bitrate manual debe estar vacío (auto) o entre 5 y 150 Mbps.",
-                    true,
-                );
-                return;
+                if !silent {
+                    show_msg(
+                        hwnd,
+                        "ClipAsh — Error",
+                        "El bitrate manual debe estar vacío (auto) o entre 5 y 150 Mbps.",
+                        true,
+                    );
+                }
+                return false;
             }
         }
     }
@@ -1304,36 +1322,39 @@ fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState) {
     base.freeze_on_occlusion = is_checked(st.chk_freeze);
 
     if let Err(err) = base.validate() {
-        show_msg(
-            hwnd,
-            "ClipAsh — Configuración inválida",
-            &format!("{err}"),
-            true,
-        );
-        return;
-    }
-
-    if let Some(parent) = st.config_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    match toml::to_string_pretty(&base)
-        .and_then(|s| fs::write(&st.config_path, s).map_err(serde::ser::Error::custom))
-    {
-        Ok(()) => {
+        if !silent {
             show_msg(
                 hwnd,
-                "ClipAsh",
-                "Ajustes guardados y aplicados en caliente.",
-                false,
-            );
-        }
-        Err(e) => {
-            show_msg(
-                hwnd,
-                "ClipAsh — Error al escribir config.toml",
-                &format!("{e}"),
+                "ClipAsh — Configuración inválida",
+                &format!("{err}"),
                 true,
             );
+        }
+        return false;
+    }
+
+    match base.save_atomic(&st.config_path) {
+        Ok(()) => {
+            if !silent {
+                show_msg(
+                    hwnd,
+                    "ClipAsh",
+                    "Ajustes guardados permanentemente en disco y aplicados en caliente.",
+                    false,
+                );
+            }
+            true
+        }
+        Err(e) => {
+            if !silent {
+                show_msg(
+                    hwnd,
+                    "ClipAsh — Error al escribir config.toml",
+                    &format!("{e}"),
+                    true,
+                );
+            }
+            false
         }
     }
 }

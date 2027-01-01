@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Default replay buffer duration in seconds (M8).
@@ -248,6 +250,48 @@ impl Config {
         let cfg: Self = toml::from_str(src).map_err(|e| ConfigError::Toml(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Validates and persists this configuration atomically to `path` (`*.tmp` + `sync_all()` +
+    /// `rename`), guaranteeing crash/power-loss safety across app restarts and PC reboots.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| ConfigError::Validation(e.to_string()))?;
+        }
+        let serialized =
+            toml::to_string_pretty(self).map_err(|e| ConfigError::Toml(e.to_string()))?;
+
+        // Skip disk write if identical content is already persisted (avoids needless hot-reloads).
+        if fs::read_to_string(path).is_ok_and(|existing| existing == serialized) {
+            return Ok(());
+        }
+
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_name);
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Validation(format!(
+                "no se pudo guardar config.toml: {err}"
+            )));
+        }
+
+        // On Windows, `fs::rename` replaces existing destination atomically via MoveFileExW.
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Validation(format!(
+                "no se pudo reemplazar config.toml: {err}"
+            )));
+        }
+        Ok(())
     }
 
     /// Validates ranges, hotkey syntax, and invariants.
@@ -749,5 +793,38 @@ mod tests {
             est.total_peak_bytes,
             est.active_bytes + est.previous_peak_bytes
         );
+    }
+
+    #[test]
+    fn save_atomic_persists_every_field_across_restart() {
+        let dir = std::env::temp_dir().join(format!("clipash_cfg_persist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        let custom = Config {
+            mode: CaptureMode::AlwaysOn,
+            monitor: MonitorTarget::Index(1),
+            hotkey: "Alt+F8".to_string(),
+            clip_duration_secs: 75,
+            fps: 120,
+            video_codec: VideoCodecPref::Hevc,
+            video_bitrate_mbps: Some(55),
+            audio_bitrate_kbps: 256,
+            record_mic: true,
+            freeze_on_occlusion: false,
+            gpu_3d_threshold: 12.5,
+            output_dir: PathBuf::from(r"D:\GamingClips"),
+            max_disk_quota_gb: Some(50),
+            include_processes: vec!["mygame.exe".to_string()],
+            exclude_processes: vec!["chrome.exe".to_string()],
+        };
+
+        custom.save_atomic(&path).unwrap();
+        assert!(path.exists());
+        assert!(!dir.join("config.toml.tmp").exists());
+
+        let reloaded = Config::from_toml_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded, custom);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

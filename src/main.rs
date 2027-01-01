@@ -1082,12 +1082,7 @@ fn load_or_create_config() -> (Config, Option<String>) {
         }
     }
     let cfg = Config::default();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(serialized) = toml::to_string_pretty(&cfg) {
-        let _ = fs::write(&path, serialized);
-    }
+    let _ = cfg.save_atomic(&path);
     (cfg, None)
 }
 
