@@ -222,7 +222,7 @@ impl RingState {
             .audio_configs
             .iter()
             .zip(self.audio.iter())
-            .map(|(cfg, queue)| slice_audio_track(cfg, queue, t0_hns))
+            .map(|(cfg, queue)| slice_audio_track(cfg, queue, t0_hns, end_hns))
             .collect();
 
         Some(ClipSnapshot {
@@ -284,6 +284,7 @@ fn slice_audio_track(
     cfg: &AudioTrackConfig,
     queue: &VecDeque<EncodedPacket>,
     t0_hns: HnsTimestamp,
+    end_hns: HnsTimestamp,
 ) -> AudioTrackSnapshot {
     if queue.is_empty() {
         return AudioTrackSnapshot {
@@ -311,17 +312,34 @@ fn slice_audio_track(
             config: cfg.clone(),
             start_offset_hns: 0,
             skip_samples: cfg.priming_samples.saturating_add(offset_samples),
-            packets: queue.iter().skip(idx).cloned().collect(),
+            packets: queue
+                .iter()
+                .skip(idx)
+                .take_while(|pkt| pkt.qpc_hns < end_hns)
+                .cloned()
+                .collect(),
         }
     } else {
         // Track started strictly after `t0_hns` (e.g., microphone reconnected late).
         let first_qpc = queue[0].qpc_hns;
+        if first_qpc >= end_hns {
+            return AudioTrackSnapshot {
+                config: cfg.clone(),
+                start_offset_hns: 0,
+                skip_samples: cfg.priming_samples,
+                packets: Vec::new(),
+            };
+        }
         let gap_hns = first_qpc.delta_hns(t0_hns).max(0);
         AudioTrackSnapshot {
             config: cfg.clone(),
             start_offset_hns: gap_hns,
             skip_samples: cfg.priming_samples,
-            packets: queue.iter().cloned().collect(),
+            packets: queue
+                .iter()
+                .take_while(|pkt| pkt.qpc_hns < end_hns)
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -746,5 +764,19 @@ mod tests {
         let out = mgr.snapshot(t0 + Duration::from_secs(31)).unwrap();
         assert_eq!(out.source, SnapshotSource::Active);
         assert_eq!(out.snapshot.video_packets.len(), 25);
+    }
+
+    #[test]
+    fn audio_tail_beyond_video_end_is_trimmed() {
+        let game = test_audio_cfg("Game", 0);
+        let mut ring = RingState::new(5, test_video_cfg(), vec![game]);
+        ring.push_video(mk_pkt(1_000, 1_000, true, 100)); // video ends at 2000 ms
+
+        ring.push_audio(0, mk_pkt(1_000, 21, true, 10));
+        ring.push_audio(0, mk_pkt(1_500, 21, true, 10));
+        ring.push_audio(0, mk_pkt(2_500, 21, true, 10)); // past video end_hns (2000 ms)
+
+        let snap = ring.build_snapshot(5).unwrap();
+        assert_eq!(snap.audio_tracks[0].packets.len(), 2);
     }
 }

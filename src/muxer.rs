@@ -450,15 +450,15 @@ fn plan_layout(snapshot: &ClipSnapshot) -> (VideoPlan, Vec<AudioPlan>, Vec<Plann
     let mut audio_raw_indices: Vec<Vec<usize>> = Vec::with_capacity(snapshot.audio_tracks.len());
     let mut audio_plans_base: Vec<AudioPlan> = Vec::with_capacity(snapshot.audio_tracks.len());
 
-    for (i, track) in snapshot.audio_tracks.iter().enumerate() {
+    for track in &snapshot.audio_tracks {
         if track.packets.is_empty() {
             continue;
         }
-        let track_idx = i + 1;
+        let seq_idx = audio_plans_base.len() + 1;
         let mut indices = Vec::new();
         let mut spc = Vec::new();
         group_into_chunks(
-            track_idx,
+            seq_idx,
             &track.packets,
             &mut raw_chunks,
             &mut indices,
@@ -487,7 +487,7 @@ fn plan_layout(snapshot: &ClipSnapshot) -> (VideoPlan, Vec<AudioPlan>, Vec<Plann
         };
 
         let plan = AudioPlan {
-            track_id: (track_idx + 1) as u32,
+            track_id: (seq_idx + 1) as u32,
             sample_rate: sr,
             channels: track.config.channels,
             bitrate_bps: track.config.bitrate_bps,
@@ -1656,6 +1656,20 @@ mod tests {
         let tkhd_audio = build_tkhd(2, 90_000, 0, 0, true);
         // `alternate_group` lives at byte offset 8 (header) + 34 = 42..44 inside `tkhd` v0.
         assert_eq!(&tkhd_audio[42..44], &[0, 0]);
+    }
+
+    #[test]
+    fn empty_first_audio_track_keeps_valid_mvhd_next_track_id() {
+        let mut snap = synthetic_snapshot();
+        // Empty track 0 (Game), non-empty track 1 (Mic).
+        snap.audio_tracks[0].packets.clear();
+
+        let (v_plan, a_plans, _, _) = plan_layout(&snap);
+        assert_eq!(v_plan.track_id, 1);
+        assert_eq!(a_plans.len(), 1);
+        assert_eq!(a_plans[0].track_id, 2);
+        let next_track_id = (a_plans.len() + 2) as u32;
+        assert!(next_track_id > a_plans[0].track_id);
     }
 
     fn parse_adts_frames(data: &[u8]) -> Vec<Vec<u8>> {
