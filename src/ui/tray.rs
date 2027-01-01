@@ -19,14 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const ID_CMD_SAVE_CLIP: usize = 1001;
 const ID_CMD_TOGGLE_PAUSE: usize = 1002;
-const ID_CMD_OPEN_CLIPS: usize = 1003;
-const ID_CMD_QUIT: usize = 1004;
+const ID_CMD_COMPRESS_LAST: usize = 1003;
+const ID_CMD_OPEN_CLIPS: usize = 1004;
+const ID_CMD_QUIT: usize = 1005;
 
 /// Commands sent from the tray context menu to the orchestrator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     SaveClip,
     TogglePause,
+    CompressLastDiscord,
     OpenClipsFolder,
     Quit,
 }
@@ -38,8 +40,16 @@ pub struct TrayNotifier {
 }
 
 impl TrayNotifier {
+    /// Creates a no-op notifier for headless diagnostic runs.
+    pub const fn noop() -> Self {
+        Self { hwnd_raw: 0 }
+    }
+
     /// Displays an info or warning balloon notification from the system tray icon.
     pub fn notify(&self, title: &str, body: &str, warning: bool) {
+        if self.hwnd_raw == 0 {
+            return;
+        }
         let hwnd = HWND(self.hwnd_raw as *mut _);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -153,6 +163,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 let cmd = match id {
                     ID_CMD_SAVE_CLIP => Some(TrayCommand::SaveClip),
                     ID_CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
+                    ID_CMD_COMPRESS_LAST => Some(TrayCommand::CompressLastDiscord),
                     ID_CMD_OPEN_CLIPS => Some(TrayCommand::OpenClipsFolder),
                     ID_CMD_QUIT => Some(TrayCommand::Quit),
                     _ => None,
@@ -198,6 +209,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(
         menu,
         MF_STRING,
+        ID_CMD_COMPRESS_LAST,
+        w!("Comprimir último (<10 MB Discord)"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
         ID_CMD_OPEN_CLIPS,
         w!("Abrir carpeta Clips"),
     );
@@ -214,6 +231,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
         Some(0),
         hwnd,
         None,
+    );
+    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+        Some(hwnd),
+        windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+        WPARAM(0),
+        LPARAM(0),
     );
     let _ = DestroyMenu(menu);
 }

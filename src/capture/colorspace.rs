@@ -1,6 +1,7 @@
 //! GPU-side `BGRA8` (full-range RGB) -> `NV12` (BT.709 studio-range) conversion via
 //! `ID3D11VideoProcessor` (zero-copy in VRAM).
 
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct3D11::{
@@ -17,14 +18,18 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 
+/// Number of pooled `NV12` textures rotated round-robin so an async hardware MFT never reads a
+/// surface while `VideoProcessorBlt` is overwriting it with a newer frame.
+const NV12_POOL_SIZE: usize = 6;
+
 /// Converts `BGRA8` textures to BT.709 `NV12` textures entirely on the GPU.
 pub struct GpuColorConverter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    nv12_texture: ID3D11Texture2D,
-    output_view: ID3D11VideoProcessorOutputView,
+    nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    next_slot: Cell<usize>,
     width: u32,
     height: u32,
 }
@@ -83,48 +88,58 @@ impl GpuColorConverter {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut nv12_tex: Option<ID3D11Texture2D> = None;
-        unsafe {
-            device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))?;
-        }
-        let nv12_texture = nv12_tex.expect("CreateTexture2D(NV12) returned None");
-
         let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
             },
         };
-        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-        unsafe {
-            video_device.CreateVideoProcessorOutputView(
-                &nv12_texture,
-                &enumerator,
-                &out_view_desc,
-                Some(&mut out_view),
-            )?;
+
+        let mut nv12_pool = Vec::with_capacity(NV12_POOL_SIZE);
+        for _ in 0..NV12_POOL_SIZE {
+            let mut nv12_tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))?;
+            }
+            let nv12_texture = nv12_tex.expect("CreateTexture2D(NV12) returned None");
+
+            let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &nv12_texture,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut out_view),
+                )?;
+            }
+            let output_view = out_view.expect("CreateVideoProcessorOutputView returned None");
+            nv12_pool.push((nv12_texture, output_view));
         }
-        let output_view = out_view.expect("CreateVideoProcessorOutputView returned None");
 
         Ok(Self {
             video_device,
             video_context,
             enumerator,
             processor,
-            nv12_texture,
-            output_view,
+            nv12_pool,
+            next_slot: Cell::new(0),
             width,
             height,
         })
     }
 
     /// Returns the dimensions this converter was configured for.
+    #[allow(dead_code)]
     pub const fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// Converts an input `BGRA8` GPU texture into the internal `NV12` BT.709 GPU texture.
+    /// Converts an input `BGRA8` GPU texture into the next pooled `NV12` BT.709 GPU texture.
     pub fn convert(&self, bgra_input: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        let slot = self.next_slot.get();
+        self.next_slot.set((slot + 1) % self.nv12_pool.len());
+        let (nv12_texture, output_view) = &self.nv12_pool[slot];
+
         let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -162,13 +177,13 @@ impl GpuColorConverter {
 
         let blt_res = unsafe {
             self.video_context
-                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams)
+                .VideoProcessorBlt(&self.processor, output_view, 0, &streams)
         };
         // Release the single COM reference held inside `ManuallyDrop` (fixes 60/s GPU view leak).
         unsafe {
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
         }
         blt_res?;
-        Ok(self.nv12_texture.clone())
+        Ok(nv12_texture.clone())
     }
 }

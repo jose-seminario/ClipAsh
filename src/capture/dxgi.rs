@@ -11,12 +11,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
+use windows::Win32::Graphics::Gdi::HMONITOR;
 
 /// Metadata describing the GPU adapter used for capture (for `encoder_profile.json` keying).
 #[derive(Debug, Clone)]
@@ -170,6 +173,10 @@ impl DxgiCapture {
             let _ = unsafe { self.duplication.ReleaseFrame() };
             return Err(CaptureError::HdrNotSupported(desc.Format));
         }
+        if desc.Width != self.width || desc.Height != self.height {
+            let _ = unsafe { self.duplication.ReleaseFrame() };
+            return Err(CaptureError::AccessLost);
+        }
 
         // GPU-to-GPU copy into persistent texture, then immediately release DXGI frame.
         unsafe {
@@ -200,6 +207,26 @@ impl DxgiCapture {
 fn find_output(
     target_idx: u32,
 ) -> std::result::Result<(IDXGIAdapter1, IDXGIOutput1, AdapterInfo), CaptureError> {
+    let (adapter, output1, info, _, _, _, _) = find_output_with_monitor(target_idx)?;
+    Ok((adapter, output1, info))
+}
+
+/// Returns `(adapter, output1, adapter_info, hmonitor, width, height, format)` for `target_idx`.
+#[allow(clippy::type_complexity)]
+pub fn find_output_with_monitor(
+    target_idx: u32,
+) -> std::result::Result<
+    (
+        IDXGIAdapter1,
+        IDXGIOutput1,
+        AdapterInfo,
+        HMONITOR,
+        u32,
+        u32,
+        DXGI_FORMAT,
+    ),
+    CaptureError,
+> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
     let mut seen = 0_u32;
     let mut adapter_idx = 0_u32;
@@ -211,6 +238,23 @@ fn find_output(
             output_idx += 1;
             if seen == target_idx {
                 let output1: IDXGIOutput1 = output.cast()?;
+                let out_desc = unsafe { output.GetDesc()? };
+                let width = (out_desc.DesktopCoordinates.right - out_desc.DesktopCoordinates.left)
+                    .max(0) as u32;
+                let height = (out_desc.DesktopCoordinates.bottom - out_desc.DesktopCoordinates.top)
+                    .max(0) as u32;
+                let mode_fmt = {
+                    let mut mode_count: u32 = 0;
+                    let _ = unsafe {
+                        output1.GetDisplayModeList(
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            windows::Win32::Graphics::Dxgi::DXGI_ENUM_MODES_INTERLACED,
+                            &mut mode_count,
+                            None,
+                        )
+                    };
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                };
                 let desc = unsafe { adapter.GetDesc1()? };
                 let end = desc
                     .Description
@@ -222,7 +266,15 @@ fn find_output(
                     luid_high: desc.AdapterLuid.HighPart,
                     description: String::from_utf16_lossy(&desc.Description[..end]),
                 };
-                return Ok((adapter, output1, info));
+                return Ok((
+                    adapter,
+                    output1,
+                    info,
+                    out_desc.Monitor,
+                    width,
+                    height,
+                    mode_fmt,
+                ));
             }
             seen += 1;
         }

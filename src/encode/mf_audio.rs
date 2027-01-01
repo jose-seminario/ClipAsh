@@ -115,6 +115,9 @@ impl MfAacEncoder {
     }
 
     /// Feeds interleaved IEEE Float32 stereo samples tagged with `start_hns` (pre-encode QPC).
+    ///
+    /// Automatically resynchronizes `carry_start_hns` when a discontinuity larger than 10 ms
+    /// occurs (e.g. silence gap, pause, or WASAPI endpoint reconnect) to prevent audio drift.
     pub fn encode_f32(
         &mut self,
         samples: &[f32],
@@ -123,15 +126,27 @@ impl MfAacEncoder {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
-        if self.carry_start_hns.is_none() {
-            self.carry_start_hns = Some(start_hns);
+        let ch = usize::from(self.channels);
+        match self.carry_start_hns {
+            None => self.carry_start_hns = Some(start_hns),
+            Some(carry_start) => {
+                let carry_frames = (self.pcm_carry.len() / ch) as i64;
+                let expected_hns = carry_start.as_hns()
+                    + ((carry_frames as i128 * HNS_PER_SEC as i128)
+                        / i64::from(self.sample_rate) as i128) as i64;
+                let drift_hns = (start_hns.as_hns() - expected_hns).abs();
+                if drift_hns > HNS_PER_SEC / 100 {
+                    // Discontinuity > 10 ms: drop partial carry and snap to authoritative QPC.
+                    self.pcm_carry.clear();
+                    self.carry_start_hns = Some(start_hns);
+                }
+            }
         }
         for &s in samples {
             let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             self.pcm_carry.push(clamped);
         }
 
-        let ch = usize::from(self.channels);
         let frame_samples = 1024 * ch;
         let mut packets = Vec::new();
 

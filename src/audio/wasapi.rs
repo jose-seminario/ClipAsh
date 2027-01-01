@@ -16,9 +16,20 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
+const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
+
+/// Native sample encoding negotiated with WASAPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleFormat {
+    Float32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
 
 /// Endpoint change listener triggering clean WASAPI reconnection on all 3 events (I5).
 #[implement(IMMNotificationClient)]
@@ -71,6 +82,7 @@ pub struct WasapiCapture {
     audio_client: IAudioClient,
     capture_client: IAudioCaptureClient,
     source_channels: u16,
+    sample_format: SampleFormat,
     is_loopback: bool,
     last_packet_end_hns: Option<HnsTimestamp>,
 }
@@ -91,7 +103,7 @@ impl WasapiCapture {
             enumerator.RegisterEndpointNotificationCallback(&listener)?;
         }
 
-        let (audio_client, capture_client, source_channels) =
+        let (audio_client, capture_client, source_channels, sample_format) =
             open_stream(&enumerator, flow, is_loopback)?;
 
         Ok(Self {
@@ -101,6 +113,7 @@ impl WasapiCapture {
             audio_client,
             capture_client,
             source_channels,
+            sample_format,
             is_loopback,
             last_packet_end_hns: None,
         })
@@ -109,10 +122,12 @@ impl WasapiCapture {
     /// Re-opens the WASAPI stream when the default endpoint changed or was invalidated (I5).
     pub fn reconnect(&mut self) -> Result<()> {
         let flow = if self.is_loopback { eRender } else { eCapture };
-        let (ac, cc, ch) = open_stream(&self.enumerator, flow, self.is_loopback)?;
+        let (ac, cc, ch, fmt) = open_stream(&self.enumerator, flow, self.is_loopback)?;
         self.audio_client = ac;
         self.capture_client = cc;
         self.source_channels = ch;
+        self.sample_format = fmt;
+        self.last_packet_end_hns = None;
         self.device_dirty.store(false, Ordering::Release);
         Ok(())
     }
@@ -180,15 +195,15 @@ impl WasapiCapture {
                 }
             }
 
-            let stereo =
-                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                    vec![0.0_f32; num_frames as usize * 2]
-                } else {
-                    let sample_count = num_frames as usize * usize::from(self.source_channels);
-                    let slice =
-                        unsafe { std::slice::from_raw_parts(data_ptr as *const f32, sample_count) };
-                    downmix_to_stereo_f32(slice, usize::from(self.source_channels))
-                };
+            let stereo = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                || data_ptr.is_null()
+            {
+                vec![0.0_f32; num_frames as usize * 2]
+            } else {
+                let sample_count = num_frames as usize * usize::from(self.source_channels);
+                let f32_samples = decode_wasapi_samples(data_ptr, sample_count, self.sample_format);
+                downmix_to_stereo_f32(&f32_samples, usize::from(self.source_channels))
+            };
 
             unsafe {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
@@ -201,10 +216,10 @@ impl WasapiCapture {
 
         // Loopback Silence Filler when WASAPI emits zero packets during quiet screens.
         if chunks.is_empty() && self.is_loopback {
+            let now = clock.now_hns()?;
             if let Some(prev_end) = self.last_packet_end_hns {
-                let now = clock.now_hns()?;
                 let gap_hns = now.delta_hns(prev_end);
-                if gap_hns >= HNS_PER_SEC / 20 && gap_hns < HNS_PER_SEC * 2 {
+                if (HNS_PER_SEC / 20..HNS_PER_SEC * 2).contains(&gap_hns) {
                     let gap_frames = ((gap_hns as i128 * i64::from(TARGET_SAMPLE_RATE) as i128)
                         / HNS_PER_SEC as i128) as usize;
                     if gap_frames > 0 {
@@ -212,6 +227,9 @@ impl WasapiCapture {
                         self.last_packet_end_hns = Some(now);
                     }
                 }
+            } else {
+                // Anchor initial silence timeline so silent sessions still emit an audio track.
+                self.last_packet_end_hns = Some(now);
             }
         }
 
@@ -230,15 +248,69 @@ impl Drop for WasapiCapture {
     }
 }
 
+fn detect_sample_format(fmt: &WAVEFORMATEX) -> SampleFormat {
+    let bits = fmt.wBitsPerSample;
+    match (fmt.wFormatTag, bits) {
+        (WAVE_FORMAT_IEEE_FLOAT, 32) => SampleFormat::Float32,
+        (WAVE_FORMAT_PCM, 16) => SampleFormat::Pcm16,
+        (WAVE_FORMAT_PCM, 24) => SampleFormat::Pcm24,
+        (WAVE_FORMAT_PCM, 32) => SampleFormat::Pcm32,
+        (WAVE_FORMAT_EXTENSIBLE, _) if fmt.cbSize >= 22 => {
+            // Read subformat GUID from `WAVEFORMATEXTENSIBLE` (offset 24, 16 bytes).
+            let ptr = fmt as *const WAVEFORMATEX as *const u8;
+            let data1 = unsafe {
+                u32::from_le_bytes(std::ptr::read_unaligned(ptr.add(24) as *const [u8; 4]))
+            };
+            match (data1, bits) {
+                (0x0000_0003, 32) => SampleFormat::Float32,
+                (0x0000_0001, 16) => SampleFormat::Pcm16,
+                (0x0000_0001, 24) => SampleFormat::Pcm24,
+                (0x0000_0001, 32) => SampleFormat::Pcm32,
+                _ => SampleFormat::Float32,
+            }
+        }
+        _ => SampleFormat::Float32,
+    }
+}
+
+fn decode_wasapi_samples(data_ptr: *const u8, sample_count: usize, fmt: SampleFormat) -> Vec<f32> {
+    match fmt {
+        SampleFormat::Float32 => {
+            unsafe { std::slice::from_raw_parts(data_ptr as *const f32, sample_count) }.to_vec()
+        }
+        SampleFormat::Pcm16 => {
+            let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const i16, sample_count) };
+            slice.iter().map(|&s| f32::from(s) / 32768.0).collect()
+        }
+        SampleFormat::Pcm24 => {
+            let bytes = unsafe { std::slice::from_raw_parts(data_ptr, sample_count * 3) };
+            bytes
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| {
+                    let raw =
+                        (i32::from(c[2]) << 24) | (i32::from(c[1]) << 16) | (i32::from(c[0]) << 8);
+                    (raw >> 8) as f32 / 8_388_608.0
+                })
+                .collect()
+        }
+        SampleFormat::Pcm32 => {
+            let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const i32, sample_count) };
+            slice.iter().map(|&s| s as f32 / 2_147_483_648.0).collect()
+        }
+    }
+}
+
 fn open_stream(
     enumerator: &IMMDeviceEnumerator,
     flow: EDataFlow,
     is_loopback: bool,
-) -> Result<(IAudioClient, IAudioCaptureClient, u16)> {
+) -> Result<(IAudioClient, IAudioCaptureClient, u16, SampleFormat)> {
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole)? };
     let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
 
-    let mut target_fmt = WAVEFORMATEX {
+    let target_fmt = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
         nChannels: TARGET_CHANNELS,
         nSamplesPerSec: TARGET_SAMPLE_RATE,
@@ -258,6 +330,7 @@ fn open_stream(
     let buffer_duration_hns = HNS_PER_SEC; // 1 s buffer margin
 
     let mut chosen_channels = TARGET_CHANNELS;
+    let mut sample_format = SampleFormat::Float32;
     let init_res = unsafe {
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -272,9 +345,11 @@ fn open_stream(
     if init_res.is_err() {
         // Fallback: open in native mix format and rely on ITU-R BS.775 software downmix (A3).
         let mix_ptr = unsafe { audio_client.GetMixFormat()? };
-        let mix = unsafe { *mix_ptr };
-        chosen_channels = mix.nChannels;
-        unsafe {
+        let mix_fmt = unsafe { std::ptr::read_unaligned(mix_ptr) };
+        chosen_channels = mix_fmt.nChannels;
+        // Read `WAVEFORMATEXTENSIBLE` subformat from the original heap buffer before freeing.
+        sample_format = detect_sample_format(unsafe { &*mix_ptr });
+        let fallback_res = unsafe {
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 base_flags,
@@ -282,17 +357,17 @@ fn open_stream(
                 0,
                 mix_ptr,
                 None,
-            )?;
+            )
+        };
+        unsafe {
             windows::Win32::System::Com::CoTaskMemFree(Some(mix_ptr as *const _));
         }
-        // Keep `target_fmt` referenced cleanly only when primary succeeded.
-        target_fmt.nChannels = chosen_channels;
+        fallback_res?;
     }
 
     let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService()? };
     unsafe {
         audio_client.Start()?;
     }
-    let _ = target_fmt;
-    Ok((audio_client, capture_client, chosen_channels))
+    Ok((audio_client, capture_client, chosen_channels, sample_format))
 }

@@ -13,6 +13,7 @@ pub const MIN_CLIP_DURATION_SECS: u32 = 5;
 /// Maximum allowed replay buffer duration in seconds (M8).
 pub const MAX_CLIP_DURATION_SECS: u32 = 120;
 /// Hard cap for `previous_ring` RAM retention across resolution changes (I7).
+#[allow(dead_code)]
 pub const MAX_PREVIOUS_RING_SECS: u32 = 60;
 
 /// Default audio bitrate in kbps (A4).
@@ -348,6 +349,7 @@ impl Config {
     }
 
     /// Estimates ring-buffer RAM usage, accounting for the `previous_ring` 60 s cap (I7).
+    #[allow(dead_code)]
     pub fn estimated_ram_bytes(&self, width: u32, height: u32) -> RamEstimate {
         let video_bps = u64::from(self.effective_video_bitrate_mbps(width, height)) * 1_000_000;
         let audio_tracks = if self.record_mic { 2_u64 } else { 1_u64 };

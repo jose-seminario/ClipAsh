@@ -81,6 +81,7 @@ impl MasterClock {
     }
 
     /// Returns the performance counter frequency in ticks per second.
+    #[allow(dead_code)]
     #[inline]
     pub const fn frequency(&self) -> i64 {
         self.qpf

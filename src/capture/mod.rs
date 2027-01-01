@@ -3,13 +3,135 @@
 
 pub mod colorspace;
 pub mod dxgi;
+pub mod wgc;
 
-use crate::clock::HnsTimestamp;
+use crate::clock::{HnsTimestamp, MasterClock};
+use dxgi::{AdapterInfo, DxgiCapture};
 use std::fmt;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use wgc::WgcCapture;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
+
+/// Minimum Windows 11 22H2 build supporting borderless WGC (`IsBorderRequired = false`).
+pub const WIN11_22H2_BUILD: u32 = 22621;
+
+/// Preferred capture backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPreference {
+    Auto,
+    Dxgi,
+    Wgc,
+}
+
+/// Active OS-gated zero-copy capture backend (WGC on Win11 22H2+, DXGI otherwise).
+pub enum CaptureBackend {
+    Dxgi(DxgiCapture),
+    Wgc(WgcCapture),
+}
+
+impl CaptureBackend {
+    /// Opens the preferred backend, falling back from WGC to DXGI if WGC fails in `Auto` mode.
+    pub fn open(
+        pref: BackendPreference,
+        os_build: u32,
+        monitor_index: Option<u32>,
+        fps: u32,
+        clock: &MasterClock,
+    ) -> std::result::Result<Self, CaptureError> {
+        let want_wgc = match pref {
+            BackendPreference::Wgc => true,
+            BackendPreference::Dxgi => false,
+            BackendPreference::Auto => os_build >= WIN11_22H2_BUILD,
+        };
+        if want_wgc {
+            match WgcCapture::new(monitor_index, fps, clock) {
+                Ok(w) => return Ok(Self::Wgc(w)),
+                Err(CaptureError::HdrNotSupported(f)) => {
+                    return Err(CaptureError::HdrNotSupported(f));
+                }
+                Err(e) if pref == BackendPreference::Wgc => return Err(e),
+                Err(_) => {
+                    // Graceful fallback to DXGI on Auto mode.
+                }
+            }
+        }
+        DxgiCapture::new(monitor_index).map(Self::Dxgi)
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Dxgi(_) => "DXGI",
+            Self::Wgc(_) => "WGC",
+        }
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        match self {
+            Self::Dxgi(c) => &c.device,
+            Self::Wgc(c) => &c.device,
+        }
+    }
+
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        match self {
+            Self::Dxgi(c) => &c.context,
+            Self::Wgc(c) => &c.context,
+        }
+    }
+
+    pub fn adapter_info(&self) -> &AdapterInfo {
+        match self {
+            Self::Dxgi(c) => &c.adapter_info,
+            Self::Wgc(c) => &c.adapter_info,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Dxgi(c) => c.width,
+            Self::Wgc(c) => c.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Dxgi(c) => c.height,
+            Self::Wgc(c) => c.height,
+        }
+    }
+
+    pub fn acquire_frame(
+        &mut self,
+        clock: &MasterClock,
+        timeout_ms: u32,
+    ) -> std::result::Result<Option<CapturedFrame>, CaptureError> {
+        match self {
+            Self::Dxgi(c) => c.acquire_frame(clock, timeout_ms),
+            Self::Wgc(c) => c.acquire_frame(clock),
+        }
+    }
+
+    pub fn last_texture(&self) -> Option<ID3D11Texture2D> {
+        match self {
+            Self::Dxgi(c) => c.last_texture(),
+            Self::Wgc(c) => c.last_texture(),
+        }
+    }
+
+    pub fn wgc_metrics(&self) -> Option<(bool, i64, u64, Option<f64>)> {
+        match self {
+            Self::Wgc(c) => Some((
+                c.border_disabled,
+                c.min_update_interval_hns,
+                c.valid_frames_seen,
+                c.v1_first_delta_ms,
+            )),
+            Self::Dxgi(_) => None,
+        }
+    }
+}
 
 /// Errors produced by the GPU capture layer.
 #[derive(Debug)]
@@ -47,6 +169,7 @@ impl From<windows::core::Error> for CaptureError {
 }
 
 /// Captured GPU frame (zero-copy `ID3D11Texture2D` in VRAM).
+#[allow(dead_code)]
 pub struct CapturedFrame {
     pub texture: ID3D11Texture2D,
     pub qpc_hns: HnsTimestamp,
