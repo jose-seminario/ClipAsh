@@ -11,9 +11,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, IDI_APPLICATION,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+    HICON, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -69,6 +69,8 @@ impl TrayNotifier {
 
 struct TrayContext {
     tx: Sender<TrayCommand>,
+    taskbar_created_msg: u32,
+    icon: HICON,
 }
 
 /// Runs the native Win32 tray icon message loop on the calling thread until Quit.
@@ -89,7 +91,14 @@ pub fn run_tray_loop<R>(
         let _ = RegisterClassW(&wc);
     }
 
-    let ctx_ptr = Box::into_raw(Box::new(TrayContext { tx }));
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let icon: HICON = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+
+    let ctx_ptr = Box::into_raw(Box::new(TrayContext {
+        tx,
+        taskbar_created_msg,
+        icon,
+    }));
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -111,17 +120,7 @@ pub fn run_tray_loop<R>(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
     }
 
-    let icon: HICON = unsafe { LoadIconW(None, IDI_APPLICATION)? };
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAY_CALLBACK,
-        hIcon: icon,
-        ..Default::default()
-    };
-    copy_utf16_fixed(&mut nid.szTip, "Clipash — Replay Recorder");
+    let nid = make_tray_nid(hwnd, icon);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
@@ -152,9 +151,22 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(ctx) = get_ctx(hwnd) {
+        if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+            let nid = make_tray_nid(hwnd, ctx.icon);
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            return LRESULT(0);
+        }
+    }
     match msg {
         WM_TRAY_CALLBACK if lparam.0 as u32 == WM_RBUTTONUP => {
             show_context_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_TRAY_CALLBACK if lparam.0 as u32 == WM_LBUTTONDBLCLK => {
+            if let Some(ctx) = get_ctx(hwnd) {
+                let _ = ctx.tx.send(TrayCommand::OpenClipsFolder);
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -239,6 +251,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
         LPARAM(0),
     );
     let _ = DestroyMenu(menu);
+}
+
+fn make_tray_nid(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: icon,
+        ..Default::default()
+    };
+    copy_utf16_fixed(&mut nid.szTip, "Clipash — Replay Recorder");
+    nid
 }
 
 fn copy_utf16_fixed(dst: &mut [u16], src: &str) {

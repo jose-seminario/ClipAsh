@@ -12,12 +12,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 
@@ -45,7 +47,11 @@ impl DxgiCapture {
     /// Opens DXGI Desktop Duplication on `monitor_index` (or primary output `0` if `None`).
     pub fn new(monitor_index: Option<u32>) -> std::result::Result<Self, CaptureError> {
         let target_idx = monitor_index.unwrap_or(0);
-        let (adapter, output1, adapter_info) = find_output(target_idx)?;
+        let (adapter, output1, adapter_info, _, _, _, out_fmt) =
+            find_output_with_monitor(target_idx)?;
+        if is_hdr_format(out_fmt) {
+            return Err(CaptureError::HdrNotSupported(out_fmt));
+        }
 
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         let mut device_opt: Option<ID3D11Device> = None;
@@ -204,13 +210,6 @@ impl DxgiCapture {
     }
 }
 
-fn find_output(
-    target_idx: u32,
-) -> std::result::Result<(IDXGIAdapter1, IDXGIOutput1, AdapterInfo), CaptureError> {
-    let (adapter, output1, info, _, _, _, _) = find_output_with_monitor(target_idx)?;
-    Ok((adapter, output1, info))
-}
-
 /// Returns `(adapter, output1, adapter_info, hmonitor, width, height, format)` for `target_idx`.
 #[allow(clippy::type_complexity)]
 pub fn find_output_with_monitor(
@@ -243,18 +242,7 @@ pub fn find_output_with_monitor(
                     .max(0) as u32;
                 let height = (out_desc.DesktopCoordinates.bottom - out_desc.DesktopCoordinates.top)
                     .max(0) as u32;
-                let mode_fmt = {
-                    let mut mode_count: u32 = 0;
-                    let _ = unsafe {
-                        output1.GetDisplayModeList(
-                            DXGI_FORMAT_B8G8R8A8_UNORM,
-                            windows::Win32::Graphics::Dxgi::DXGI_ENUM_MODES_INTERLACED,
-                            &mut mode_count,
-                            None,
-                        )
-                    };
-                    DXGI_FORMAT_B8G8R8A8_UNORM
-                };
+                let mode_fmt = detect_output_hdr_format(&output1);
                 let desc = unsafe { adapter.GetDesc1()? };
                 let end = desc
                     .Description
@@ -284,4 +272,45 @@ pub fn find_output_with_monitor(
     Err(CaptureError::Win32(windows::core::Error::from_hresult(
         windows::Win32::Foundation::E_INVALIDARG,
     )))
+}
+
+/// Checks `IDXGIOutput6::GetDesc1()` for active HDR color spaces (PQ G2084 / scRGB linear G10)
+/// so both WGC and DXGI enforce Spec v3.1 V2 option (b) reliably before creating surfaces.
+fn detect_output_hdr_format(output1: &IDXGIOutput1) -> DXGI_FORMAT {
+    if let Ok(output6) = output1.cast::<IDXGIOutput6>() {
+        if let Ok(desc1) = unsafe { output6.GetDesc1() } {
+            if desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                return DXGI_FORMAT_R10G10B10A2_UNORM;
+            }
+            if desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 {
+                return DXGI_FORMAT_R16G16B16A16_FLOAT;
+            }
+        }
+    }
+    DXGI_FORMAT_B8G8R8A8_UNORM
+}
+
+/// Resolves a Win32 `HMONITOR` handle (`isize`) to its zero-based global DXGI output index.
+pub fn monitor_index_from_hmonitor(target_hmon: isize) -> Option<u32> {
+    if target_hmon == 0 {
+        return None;
+    }
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+    let mut seen = 0_u32;
+    let mut adapter_idx = 0_u32;
+
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+        adapter_idx += 1;
+        let mut output_idx = 0_u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+            output_idx += 1;
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                if desc.Monitor.0 as isize == target_hmon {
+                    return Some(seen);
+                }
+            }
+            seen += 1;
+        }
+    }
+    None
 }

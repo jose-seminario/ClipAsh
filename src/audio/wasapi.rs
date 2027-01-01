@@ -1,7 +1,8 @@
-//! WASAPI Loopback (game/system) and Capture (mic) with `AUTOCONVERTPCM` (A3), silence filler
-//! anchored to `pu64QPCPosition` (`HnsTimestamp`, B4), and `IMMNotificationClient` recovery (I5).
+//! WASAPI Loopback (game/system) and Capture (mic) with `AUTOCONVERTPCM` (A3), phase-locked
+//! silence filler anchored to `pu64QPCPosition` (`HnsTimestamp`, B4), sample-rate fallback
+//! resampling, and `IMMNotificationClient` recovery (I5).
 
-use super::downmix_to_stereo_f32;
+use super::{downmix_to_stereo_f32, resample_stereo_f32};
 use crate::clock::{HnsTimestamp, MasterClock, HNS_PER_SEC};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,6 +22,10 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
+
+/// Safety lag cushion (30 ms) behind `clock.now_hns()` used by the idle loopback Silence Filler
+/// so synthetic silence never runs ahead of incoming hardware `pu64QPCPosition` timestamps.
+const LOOPBACK_SAFE_LAG_HNS: i64 = (HNS_PER_SEC * 30) / 1_000;
 
 /// Native sample encoding negotiated with WASAPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +86,7 @@ pub struct WasapiCapture {
     device_dirty: Arc<AtomicBool>,
     audio_client: IAudioClient,
     capture_client: IAudioCaptureClient,
+    source_sample_rate: u32,
     source_channels: u16,
     sample_format: SampleFormat,
     is_loopback: bool,
@@ -103,7 +109,7 @@ impl WasapiCapture {
             enumerator.RegisterEndpointNotificationCallback(&listener)?;
         }
 
-        let (audio_client, capture_client, source_channels, sample_format) =
+        let (audio_client, capture_client, source_sample_rate, source_channels, sample_format) =
             open_stream(&enumerator, flow, is_loopback)?;
 
         Ok(Self {
@@ -112,6 +118,7 @@ impl WasapiCapture {
             device_dirty,
             audio_client,
             capture_client,
+            source_sample_rate,
             source_channels,
             sample_format,
             is_loopback,
@@ -122,9 +129,10 @@ impl WasapiCapture {
     /// Re-opens the WASAPI stream when the default endpoint changed or was invalidated (I5).
     pub fn reconnect(&mut self) -> Result<()> {
         let flow = if self.is_loopback { eRender } else { eCapture };
-        let (ac, cc, ch, fmt) = open_stream(&self.enumerator, flow, self.is_loopback)?;
+        let (ac, cc, sr, ch, fmt) = open_stream(&self.enumerator, flow, self.is_loopback)?;
         self.audio_client = ac;
         self.capture_client = cc;
+        self.source_sample_rate = sr;
         self.source_channels = ch;
         self.sample_format = fmt;
         self.last_packet_end_hns = None;
@@ -132,9 +140,10 @@ impl WasapiCapture {
         Ok(())
     }
 
-    /// Drains all currently queued WASAPI packets, inserting silence across QPC gaps (B4).
+    /// Drains all currently queued WASAPI packets, inserting phase-locked silence across QPC gaps
+    /// and trimming any sub-buffer overlap (B4).
     ///
-    /// Returns `(stereo_f32_samples, first_sample_hns)` blocks.
+    /// Returns `(stereo_48khz_f32_samples, first_sample_hns)` blocks.
     pub fn drain_packets(&mut self, clock: &MasterClock) -> Result<Vec<(Vec<f32>, HnsTimestamp)>> {
         if self.device_dirty.load(Ordering::Acquire) {
             let _ = self.reconnect();
@@ -183,19 +192,7 @@ impl WasapiCapture {
                 clock.now_hns()?
             };
 
-            // Silence Filler: fill gaps > 10 ms between previous packet end and `pkt_hns`.
-            if let Some(prev_end) = self.last_packet_end_hns {
-                let gap_hns = pkt_hns.delta_hns(prev_end);
-                if gap_hns > HNS_PER_SEC / 100 && gap_hns < HNS_PER_SEC * 5 {
-                    let gap_frames = ((gap_hns as i128 * i64::from(TARGET_SAMPLE_RATE) as i128)
-                        / HNS_PER_SEC as i128) as usize;
-                    if gap_frames > 0 {
-                        chunks.push((vec![0.0_f32; gap_frames * 2], prev_end));
-                    }
-                }
-            }
-
-            let stereo = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+            let stereo_native = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                 || data_ptr.is_null()
             {
                 vec![0.0_f32; num_frames as usize * 2]
@@ -209,31 +206,94 @@ impl WasapiCapture {
                 let _ = self.capture_client.ReleaseBuffer(num_frames);
             }
 
-            let pkt_dur_hns = (i64::from(num_frames) * HNS_PER_SEC) / i64::from(TARGET_SAMPLE_RATE);
-            self.last_packet_end_hns = Some(HnsTimestamp(pkt_hns.as_hns() + pkt_dur_hns));
-            chunks.push((stereo, pkt_hns));
+            let stereo_48k =
+                resample_stereo_f32(&stereo_native, self.source_sample_rate, TARGET_SAMPLE_RATE);
+            reconcile_packet_timeline(
+                &mut self.last_packet_end_hns,
+                &mut chunks,
+                stereo_48k,
+                pkt_hns,
+            );
         }
 
         // Loopback Silence Filler when WASAPI emits zero packets during quiet screens.
         if chunks.is_empty() && self.is_loopback {
             let now = clock.now_hns()?;
-            if let Some(prev_end) = self.last_packet_end_hns {
-                let gap_hns = now.delta_hns(prev_end);
-                if (HNS_PER_SEC / 20..HNS_PER_SEC * 2).contains(&gap_hns) {
-                    let gap_frames = ((gap_hns as i128 * i64::from(TARGET_SAMPLE_RATE) as i128)
-                        / HNS_PER_SEC as i128) as usize;
-                    if gap_frames > 0 {
-                        chunks.push((vec![0.0_f32; gap_frames * 2], prev_end));
-                        self.last_packet_end_hns = Some(now);
-                    }
-                }
-            } else {
-                // Anchor initial silence timeline so silent sessions still emit an audio track.
-                self.last_packet_end_hns = Some(now);
-            }
+            reconcile_idle_silence(&mut self.last_packet_end_hns, &mut chunks, now);
         }
 
         Ok(chunks)
+    }
+}
+
+/// Reconciles an incoming 48 kHz stereo packet against `last_end_hns` so total emitted PCM frames
+/// remain 100% phase-locked to the QPC timeline across gaps and overlaps.
+fn reconcile_packet_timeline(
+    last_end_hns: &mut Option<HnsTimestamp>,
+    chunks: &mut Vec<(Vec<f32>, HnsTimestamp)>,
+    mut stereo_48k: Vec<f32>,
+    pkt_hns: HnsTimestamp,
+) {
+    let mut effective_hns = pkt_hns;
+    if let Some(prev_end) = *last_end_hns {
+        let gap_hns = pkt_hns.delta_hns(prev_end);
+        if gap_hns > 0 && gap_hns < HNS_PER_SEC * 5 {
+            let gap_frames = ((gap_hns as i128 * i64::from(TARGET_SAMPLE_RATE) as i128
+                + (HNS_PER_SEC as i128 / 2))
+                / HNS_PER_SEC as i128) as usize;
+            if gap_frames > 0 {
+                chunks.push((vec![0.0_f32; gap_frames * 2], prev_end));
+                let filled_hns = (gap_frames as i128 * HNS_PER_SEC as i128)
+                    / i64::from(TARGET_SAMPLE_RATE) as i128;
+                effective_hns = HnsTimestamp(prev_end.as_hns() + filled_hns as i64);
+            }
+        } else if gap_hns < 0 && gap_hns > -HNS_PER_SEC {
+            // Packet overlaps already-emitted idle silence: trim leading frames cleanly.
+            let overlap_frames = (((-gap_hns) as i128 * i64::from(TARGET_SAMPLE_RATE) as i128
+                + (HNS_PER_SEC as i128 / 2))
+                / HNS_PER_SEC as i128) as usize;
+            let total_frames = stereo_48k.len() / 2;
+            let trim = overlap_frames.min(total_frames);
+            stereo_48k.drain(..trim * 2);
+            effective_hns = prev_end;
+        }
+    }
+
+    let emitted_frames = stereo_48k.len() / 2;
+    if emitted_frames == 0 {
+        return;
+    }
+    let dur_hns = ((emitted_frames as i128 * HNS_PER_SEC as i128)
+        / i64::from(TARGET_SAMPLE_RATE) as i128) as i64;
+    *last_end_hns = Some(HnsTimestamp(effective_hns.as_hns() + dur_hns));
+    chunks.push((stereo_48k, effective_hns));
+}
+
+/// Emits idle loopback silence up to `now - LOOPBACK_SAFE_LAG_HNS` (never ahead of WASAPI's mixer
+/// timestamp horizon).
+fn reconcile_idle_silence(
+    last_end_hns: &mut Option<HnsTimestamp>,
+    chunks: &mut Vec<(Vec<f32>, HnsTimestamp)>,
+    now: HnsTimestamp,
+) {
+    let safe_horizon = HnsTimestamp(now.as_hns().saturating_sub(LOOPBACK_SAFE_LAG_HNS));
+    if let Some(prev_end) = *last_end_hns {
+        let gap_hns = safe_horizon.delta_hns(prev_end);
+        if (HNS_PER_SEC / 20..HNS_PER_SEC * 2).contains(&gap_hns) {
+            let gap_frames = ((gap_hns as i128 * i64::from(TARGET_SAMPLE_RATE) as i128)
+                / HNS_PER_SEC as i128) as usize;
+            if gap_frames > 0 {
+                let filled_hns = (gap_frames as i128 * HNS_PER_SEC as i128)
+                    / i64::from(TARGET_SAMPLE_RATE) as i128;
+                chunks.push((vec![0.0_f32; gap_frames * 2], prev_end));
+                *last_end_hns = Some(HnsTimestamp(prev_end.as_hns() + filled_hns as i64));
+            }
+        } else if gap_hns >= HNS_PER_SEC * 2 {
+            // Long stall (> 2 s): re-anchor to safe horizon.
+            *last_end_hns = Some(safe_horizon);
+        }
+    } else {
+        *last_end_hns = Some(safe_horizon);
     }
 }
 
@@ -256,7 +316,6 @@ fn detect_sample_format(fmt: &WAVEFORMATEX) -> SampleFormat {
         (WAVE_FORMAT_PCM, 24) => SampleFormat::Pcm24,
         (WAVE_FORMAT_PCM, 32) => SampleFormat::Pcm32,
         (WAVE_FORMAT_EXTENSIBLE, _) if fmt.cbSize >= 22 => {
-            // Read subformat GUID from `WAVEFORMATEXTENSIBLE` (offset 24, 16 bytes).
             let ptr = fmt as *const WAVEFORMATEX as *const u8;
             let data1 = unsafe {
                 u32::from_le_bytes(std::ptr::read_unaligned(ptr.add(24) as *const [u8; 4]))
@@ -306,7 +365,7 @@ fn open_stream(
     enumerator: &IMMDeviceEnumerator,
     flow: EDataFlow,
     is_loopback: bool,
-) -> Result<(IAudioClient, IAudioCaptureClient, u16, SampleFormat)> {
+) -> Result<(IAudioClient, IAudioCaptureClient, u32, u16, SampleFormat)> {
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole)? };
     let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
 
@@ -329,6 +388,7 @@ fn open_stream(
         base_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let buffer_duration_hns = HNS_PER_SEC; // 1 s buffer margin
 
+    let mut chosen_rate = TARGET_SAMPLE_RATE;
     let mut chosen_channels = TARGET_CHANNELS;
     let mut sample_format = SampleFormat::Float32;
     let init_res = unsafe {
@@ -343,11 +403,11 @@ fn open_stream(
     };
 
     if init_res.is_err() {
-        // Fallback: open in native mix format and rely on ITU-R BS.775 software downmix (A3).
+        // Fallback: open in native mix format and rely on ITU-R BS.775 downmix + resampling (A3).
         let mix_ptr = unsafe { audio_client.GetMixFormat()? };
         let mix_fmt = unsafe { std::ptr::read_unaligned(mix_ptr) };
-        chosen_channels = mix_fmt.nChannels;
-        // Read `WAVEFORMATEXTENSIBLE` subformat from the original heap buffer before freeing.
+        chosen_rate = mix_fmt.nSamplesPerSec.max(8_000);
+        chosen_channels = mix_fmt.nChannels.max(1);
         sample_format = detect_sample_format(unsafe { &*mix_ptr });
         let fallback_res = unsafe {
             audio_client.Initialize(
@@ -369,5 +429,65 @@ fn open_stream(
     unsafe {
         audio_client.Start()?;
     }
-    Ok((audio_client, capture_client, chosen_channels, sample_format))
+    Ok((
+        audio_client,
+        capture_client,
+        chosen_rate,
+        chosen_channels,
+        sample_format,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_to_gunshot_transitions_never_accumulate_drift() {
+        let mut last_end: Option<HnsTimestamp> = None;
+        let mut total_stereo_frames: usize = 0;
+        let t_start_ms = 1_000_i64;
+        let mut now_ms = t_start_ms;
+
+        // Anchor idle loopback at t = 1000 ms (safe_horizon = 970 ms).
+        let mut init_chunks = Vec::new();
+        reconcile_idle_silence(
+            &mut last_end,
+            &mut init_chunks,
+            HnsTimestamp(now_ms * 10_000),
+        );
+        let anchor_hns = last_end.unwrap().as_hns();
+
+        // Simulate 50 cycles of: 200 ms total silence -> sudden 20 ms gunshot lagging `now` by 20 ms
+        // (and even 40 ms lag to exercise overlap trimming!).
+        for cycle in 0..50 {
+            for _ in 0..12 {
+                now_ms += 16;
+                let mut chunks = Vec::new();
+                reconcile_idle_silence(&mut last_end, &mut chunks, HnsTimestamp(now_ms * 10_000));
+                for (pcm, _) in chunks {
+                    total_stereo_frames += pcm.len() / 2;
+                }
+            }
+
+            now_ms += 10;
+            let lag_ms = if cycle % 2 == 0 { 15 } else { 40 }; // 15 ms gap vs 10 ms overlap
+            let pkt_hns = HnsTimestamp((now_ms - lag_ms) * 10_000);
+            let pkt_pcm = vec![0.75_f32; 960 * 2]; // 20 ms @ 48 kHz
+            let mut chunks = Vec::new();
+            reconcile_packet_timeline(&mut last_end, &mut chunks, pkt_pcm, pkt_hns);
+            for (pcm, _) in chunks {
+                total_stereo_frames += pcm.len() / 2;
+            }
+        }
+
+        let elapsed_hns = last_end.unwrap().as_hns() - anchor_hns;
+        let expected_frames = ((elapsed_hns as i128 * 48_000) / HNS_PER_SEC as i128) as isize;
+        let drift_frames = (total_stereo_frames as isize - expected_frames).abs();
+        // Zero cumulative drift (< 2 samples = 0.04 ms across 50 silence/gunshot transitions!).
+        assert!(
+            drift_frames <= 2,
+            "cumulative audio drift={drift_frames} frames (got {total_stereo_frames}, expected {expected_frames})"
+        );
+    }
 }

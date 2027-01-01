@@ -351,6 +351,7 @@ pub struct RingManager {
     clip_duration_secs: u32,
     active_ring: Option<RingState>,
     previous_ring: Option<ClipSnapshot>,
+    previous_is_diff_res: bool,
     previous_expires_at: Option<Instant>,
     frozen_until: Option<Instant>,
     last_resolution: Option<(u32, u32)>,
@@ -364,6 +365,7 @@ impl RingManager {
             clip_duration_secs,
             active_ring: None,
             previous_ring: None,
+            previous_is_diff_res: false,
             previous_expires_at: None,
             frozen_until: None,
             last_resolution: None,
@@ -377,18 +379,24 @@ impl RingManager {
         self.clip_duration_secs = secs;
     }
 
-    /// Starts or replaces the active ring. On a resolution change, freezes the old ring into
-    /// `previous_ring` (capped at `min(clip_duration_secs, 60)` seconds per I7).
+    /// Starts or replaces the active ring. Preserves the prior ring into `previous_ring` (capped
+    /// at `min(clip_duration_secs, 60)` seconds per I7) across resolution changes, occlusion
+    /// unfreezes, or capture pipeline rebuilds so recent gameplay is never lost.
     pub fn start_or_resize(
         &mut self,
         video_cfg: VideoTrackConfig,
         audio_cfgs: Vec<AudioTrackConfig>,
         now: Instant,
     ) {
+        self.expire_if_due(now);
         let new_res = (video_cfg.width, video_cfg.height);
         let is_resize = self.last_resolution.is_some_and(|old| old != new_res);
+        let has_prior_gameplay = self
+            .active_ring
+            .as_ref()
+            .is_some_and(|r| r.buffered_duration_hns() >= HNS_PER_SEC);
 
-        if is_resize {
+        if is_resize || has_prior_gameplay {
             let cap_secs = self.clip_duration_secs.min(60);
             if let Some(prev) = self
                 .active_ring
@@ -397,11 +405,12 @@ impl RingManager {
             {
                 let ttl = Duration::from_secs(u64::from(cap_secs));
                 self.previous_ring = Some(prev);
+                self.previous_is_diff_res = is_resize;
                 self.previous_expires_at = Some(now + ttl);
-                self.resized_recently = true;
+                self.resized_recently = is_resize;
             }
-        } else {
-            self.previous_ring = None;
+        } else if self.previous_ring.is_none() {
+            self.previous_is_diff_res = false;
             self.previous_expires_at = None;
             self.resized_recently = false;
         }
@@ -430,6 +439,7 @@ impl RingManager {
             && ring.buffered_duration_hns() >= MIN_ACTIVE_SECS_AFTER_RESIZE * HNS_PER_SEC
         {
             self.previous_ring = None;
+            self.previous_is_diff_res = false;
             self.previous_expires_at = None;
         }
     }
@@ -461,6 +471,7 @@ impl RingManager {
     pub fn expire_if_due(&mut self, now: Instant) {
         if self.previous_expires_at.is_some_and(|exp| now >= exp) {
             self.previous_ring = None;
+            self.previous_is_diff_res = false;
             self.previous_expires_at = None;
         }
         if self.frozen_until.is_some_and(|exp| now >= exp) {
@@ -471,10 +482,15 @@ impl RingManager {
         }
     }
 
-    /// Builds a snapshot obeying the I3 resolution-change rule.
+    /// Builds a snapshot obeying the I3 resolution-change & freeze-retention rules.
     pub fn snapshot(&mut self, now: Instant) -> Option<SnapshotOutcome> {
         self.expire_if_due(now);
         let min_active_hns = MIN_ACTIVE_SECS_AFTER_RESIZE * HNS_PER_SEC;
+        let prev_source = if self.previous_is_diff_res {
+            SnapshotSource::PreviousResolution
+        } else {
+            SnapshotSource::Active
+        };
 
         if let Some(active) = self.active_ring.as_ref() {
             let buffered = active.buffered_duration_hns();
@@ -482,7 +498,7 @@ impl RingManager {
                 if let Some(prev) = self.previous_ring.clone() {
                     return Some(SnapshotOutcome {
                         snapshot: prev,
-                        source: SnapshotSource::PreviousResolution,
+                        source: prev_source,
                     });
                 }
             }
@@ -501,7 +517,7 @@ impl RingManager {
 
         self.previous_ring.clone().map(|prev| SnapshotOutcome {
             snapshot: prev,
-            source: SnapshotSource::PreviousResolution,
+            source: prev_source,
         })
     }
 }
@@ -709,5 +725,26 @@ mod tests {
 
         // After clip_duration expires, frozen ring is released.
         assert!(mgr.snapshot(t0 + Duration::from_secs(8)).is_none());
+    }
+
+    #[test]
+    fn ring_manager_preserves_frozen_gameplay_across_same_res_resume() {
+        let mut mgr = RingManager::new(30);
+        let t0 = Instant::now();
+        mgr.start_or_resize(test_video_cfg(), vec![], t0);
+        for sec in 0..25 {
+            mgr.push_video(mk_pkt(sec * 1_000, 1_000, true, 100));
+        }
+
+        // User Alt+Tabs for 4 s and returns to the same 1080p game.
+        mgr.freeze(t0 + Duration::from_secs(25));
+        mgr.start_or_resize(test_video_cfg(), vec![], t0 + Duration::from_secs(29));
+        mgr.push_video(mk_pkt(0, 1_000, true, 100));
+        mgr.push_video(mk_pkt(1_000, 1_000, true, 100));
+
+        // Pressing hotkey 2 s after returning still delivers the 25 s pre-Alt+Tab clip!
+        let out = mgr.snapshot(t0 + Duration::from_secs(31)).unwrap();
+        assert_eq!(out.source, SnapshotSource::Active);
+        assert_eq!(out.snapshot.video_packets.len(), 25);
     }
 }

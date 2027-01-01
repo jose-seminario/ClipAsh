@@ -1,6 +1,8 @@
-//! Event-driven game detector with PDH GPU heuristic (I6), blacklist (M2), launcher child
-//! resolution (I8), `FileDescription` UTF-16 decoding (A5/A6), and occlusion freeze (A1).
+//! Event-driven game detector with PDH GPU heuristic (I6), blacklist (M2), multi-depth launcher
+//! child resolution (I8), `FileDescription` UTF-16 decoding (A5/A6), multi-monitor mapping, and
+//! rock-solid occlusion freeze (A1).
 
+use crate::capture::dxgi::monitor_index_from_hmonitor;
 use crate::config::{decode_utf16_description, sanitize_ntfs_name, Config};
 use std::ffi::c_void;
 use std::path::Path;
@@ -24,7 +26,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
@@ -40,9 +42,21 @@ const KNOWN_LAUNCHERS: &[&str] = &[
     "playnite.fullscreenapp.exe",
 ];
 
+const HELPER_SUBSTRINGS: &[&str] = &[
+    "crash",
+    "easyanticheat",
+    "eac_",
+    "battleye",
+    "beservice",
+    "webhelper",
+    "cefprocess",
+    "helper.exe",
+    "unins",
+];
+
 static FOREGROUND_CHANGED: AtomicBool = AtomicBool::new(true);
 
-/// High-level detector state controlling capture lifecycle and ring freezing.
+/// High-level detector state controlling capture lifecycle, target monitor, and ring freezing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectorState {
     Idle,
@@ -50,13 +64,50 @@ pub enum DetectorState {
         hwnd: isize,
         pid: u32,
         monitor_raw: isize,
+        monitor_index: u32,
         game_name: String,
     },
     Frozen {
         hwnd: isize,
+        pid: u32,
         monitor_raw: isize,
+        monitor_index: u32,
         game_name: String,
     },
+}
+
+/// Pure decision outcome when evaluating an already-tracked game window against foreground focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackedGameAction {
+    KeepRecording,
+    Freeze,
+    GameExited,
+}
+
+/// Pure decision rule for Spec v3.1 (A1) multi-monitor occlusion & minimize freeze:
+/// - If the game window no longer exists -> `GameExited` (transitions to `Idle`, ring stays frozen).
+/// - If the game window is minimized -> `Freeze`.
+/// - If `freeze_on_occlusion` is enabled and another visible process holds focus on the **same**
+///   `HMONITOR` -> `Freeze`.
+/// - If the user focuses an app on a **different** monitor while the game remains unminimized on
+///   its own monitor -> `KeepRecording`!
+pub fn decide_tracked_game_action(
+    game_exists: bool,
+    game_iconic: bool,
+    freeze_on_occlusion: bool,
+    fg_same_monitor: bool,
+    fg_same_pid: bool,
+) -> TrackedGameAction {
+    if !game_exists {
+        return TrackedGameAction::GameExited;
+    }
+    if game_iconic {
+        return TrackedGameAction::Freeze;
+    }
+    if freeze_on_occlusion && fg_same_monitor && !fg_same_pid {
+        return TrackedGameAction::Freeze;
+    }
+    TrackedGameAction::KeepRecording
 }
 
 /// RAII wrapper for `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` (I9).
@@ -230,6 +281,11 @@ impl GameDetector {
         &self.state
     }
 
+    /// Forces immediate re-evaluation on the next `poll()` (e.g. after `config.toml` hot-reload).
+    pub fn mark_dirty(&mut self) {
+        FOREGROUND_CHANGED.store(true, Ordering::Release);
+    }
+
     /// Re-evaluates on foreground change event or 5 s fallback timer.
     ///
     /// Returns `Some(new_state)` whenever the detector state changes.
@@ -252,6 +308,9 @@ impl GameDetector {
 
     fn evaluate(&mut self, cfg: &Config) -> DetectorState {
         let fg = unsafe { GetForegroundWindow() };
+        let (fg_mon, fg_pid) = foreground_info(fg);
+
+        // 1. If the foreground window itself is a qualifying fullscreen game, record it!
         if !fg.0.is_null() {
             if let Some(cand) = inspect_candidate(fg, cfg) {
                 if self.gpu_confirms_game(cfg, &cand.exe_name) {
@@ -259,46 +318,87 @@ impl GameDetector {
                         hwnd: cand.hwnd,
                         pid: cand.pid,
                         monitor_raw: cand.monitor_raw,
+                        monitor_index: cand.monitor_index,
                         game_name: cand.game_name,
                     };
                 }
             }
         }
 
-        // Occlusion freeze check (A1): if a game was active and another window now holds focus
-        // on the SAME HMONITOR (or the game is minimized), freeze immediately!
-        if cfg.freeze_on_occlusion {
-            if let DetectorState::Recording {
+        // 2. Evaluate already-tracked game (in EITHER `Recording` OR `Frozen` state!) so a 5 s
+        //    sweep while Alt+Tabbed never unfreezes an occluded borderless game.
+        let tracked = match &self.state {
+            DetectorState::Recording {
                 hwnd,
+                pid,
                 monitor_raw,
+                monitor_index,
                 game_name,
-                ..
-            } = &self.state
-            {
-                let game_hwnd = HWND(*hwnd as *mut c_void);
-                let game_iconic = unsafe { IsIconic(game_hwnd) }.as_bool();
-                let fg_mon = if !fg.0.is_null() {
-                    unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) }.0 as isize
-                } else {
-                    0
-                };
-                if game_iconic || fg != game_hwnd || fg_mon == *monitor_raw {
+            }
+            | DetectorState::Frozen {
+                hwnd,
+                pid,
+                monitor_raw,
+                monitor_index,
+                game_name,
+            } => Some((*hwnd, *pid, *monitor_raw, *monitor_index, game_name.clone())),
+            DetectorState::Idle => None,
+        };
+
+        if let Some((hwnd, pid, monitor_raw, monitor_index, game_name)) = tracked {
+            let game_hwnd = HWND(hwnd as *mut c_void);
+            let game_exists = unsafe { IsWindow(Some(game_hwnd)) }.as_bool();
+            let game_iconic = game_exists && unsafe { IsIconic(game_hwnd) }.as_bool();
+            let fg_same_mon = fg_mon != 0 && fg_mon == monitor_raw;
+            let fg_same_pid = fg_pid != 0 && fg_pid == pid;
+
+            match decide_tracked_game_action(
+                game_exists,
+                game_iconic,
+                cfg.freeze_on_occlusion,
+                fg_same_mon,
+                fg_same_pid,
+            ) {
+                TrackedGameAction::KeepRecording => {
+                    // Confirm window still covers >= 95% of its monitor (not switched to windowed).
+                    if is_hwnd_still_fullscreen(game_hwnd) {
+                        let cur_mon =
+                            unsafe { MonitorFromWindow(game_hwnd, MONITOR_DEFAULTTONEAREST) }.0
+                                as isize;
+                        let cur_idx = monitor_index_from_hmonitor(cur_mon).unwrap_or(monitor_index);
+                        return DetectorState::Recording {
+                            hwnd,
+                            pid,
+                            monitor_raw: cur_mon,
+                            monitor_index: cur_idx,
+                            game_name,
+                        };
+                    }
+                }
+                TrackedGameAction::Freeze => {
                     return DetectorState::Frozen {
-                        hwnd: *hwnd,
-                        monitor_raw: *monitor_raw,
-                        game_name: game_name.clone(),
+                        hwnd,
+                        pid,
+                        monitor_raw,
+                        monitor_index,
+                        game_name,
                     };
+                }
+                TrackedGameAction::GameExited => {
+                    // Fall through to see if another game is open, else Idle.
                 }
             }
         }
 
-        // Fallback sweep across visible fullscreen/borderless windows.
-        if let Some(cand) = find_fullscreen_candidate(cfg) {
+        // 3. Fallback sweep across visible fullscreen/borderless windows (e.g. game running on
+        //    Monitor 1 while user currently has Discord focused on Monitor 2).
+        if let Some(cand) = find_fullscreen_candidate(cfg, fg_mon, fg_pid) {
             if self.gpu_confirms_game(cfg, &cand.exe_name) {
                 return DetectorState::Recording {
                     hwnd: cand.hwnd,
                     pid: cand.pid,
                     monitor_raw: cand.monitor_raw,
+                    monitor_index: cand.monitor_index,
                     game_name: cand.game_name,
                 };
             }
@@ -327,10 +427,42 @@ impl GameDetector {
     }
 }
 
+fn foreground_info(fg: HWND) -> (isize, u32) {
+    if fg.0.is_null() || !unsafe { IsWindowVisible(fg) }.as_bool() {
+        return (0, 0);
+    }
+    let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    (mon, pid)
+}
+
+fn is_hwnd_still_fullscreen(hwnd: HWND) -> bool {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return false;
+    }
+    let mut win_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+        return false;
+    }
+    let hmon: HMONITOR = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return false;
+    }
+    is_fullscreen_coverage(win_rect, mi.rcMonitor)
+}
+
 struct WindowCandidate {
     hwnd: isize,
     pid: u32,
     monitor_raw: isize,
+    monitor_index: u32,
     exe_name: String,
     game_name: String,
 }
@@ -360,7 +492,7 @@ fn inspect_candidate(hwnd: HWND, cfg: &Config) -> Option<WindowCandidate> {
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == 0 {
+    if pid == 0 || pid == std::process::id() {
         return None;
     }
 
@@ -378,12 +510,12 @@ fn inspect_candidate(hwnd: HWND, cfg: &Config) -> Option<WindowCandidate> {
         return None;
     }
 
-    // Resolve launcher -> child process name if needed (I8).
+    // Resolve launcher -> child/descendant game process name if needed (I8).
     let resolved_path = if KNOWN_LAUNCHERS
         .iter()
         .any(|l| l.eq_ignore_ascii_case(&exe_name))
     {
-        find_child_process_path(pid).unwrap_or(exe_path)
+        find_game_descendant_path(pid, &cfg.exclude_processes).unwrap_or(exe_path)
     } else {
         exe_path
     };
@@ -395,29 +527,47 @@ fn inspect_candidate(hwnd: HWND, cfg: &Config) -> Option<WindowCandidate> {
             .unwrap_or_else(|| "Game".to_string())
     });
 
+    let monitor_raw = hmon.0 as isize;
+    let monitor_index = monitor_index_from_hmonitor(monitor_raw).unwrap_or(0);
+
     Some(WindowCandidate {
         hwnd: hwnd.0 as isize,
         pid,
-        monitor_raw: hmon.0 as isize,
+        monitor_raw,
+        monitor_index,
         exe_name,
         game_name: sanitize_ntfs_name(&raw_name),
     })
 }
 
-fn find_fullscreen_candidate(cfg: &Config) -> Option<WindowCandidate> {
+fn find_fullscreen_candidate(cfg: &Config, fg_mon: isize, fg_pid: u32) -> Option<WindowCandidate> {
     struct Ctx<'a> {
         cfg: &'a Config,
+        fg_mon: isize,
+        fg_pid: u32,
         found: Option<WindowCandidate>,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
         if let Some(cand) = inspect_candidate(hwnd, ctx.cfg) {
-            ctx.found = Some(cand);
-            return false.into();
+            // Do not pick an occluded background borderless window on the foreground monitor (A1).
+            let occluded = ctx.cfg.freeze_on_occlusion
+                && ctx.fg_mon != 0
+                && ctx.fg_mon == cand.monitor_raw
+                && ctx.fg_pid != cand.pid;
+            if !occluded {
+                ctx.found = Some(cand);
+                return false.into();
+            }
         }
         true.into()
     }
-    let mut ctx = Ctx { cfg, found: None };
+    let mut ctx = Ctx {
+        cfg,
+        fg_mon,
+        fg_pid,
+        found: None,
+    };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
     }
@@ -454,6 +604,12 @@ pub fn is_blacklisted(exe_name: &str, patterns: &[String]) -> bool {
     })
 }
 
+/// Returns `true` for crash handlers, anti-cheat bootstrappers, and browser helper processes.
+pub fn is_helper_exe(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    HELPER_SUBSTRINGS.iter().any(|sub| lower.contains(sub))
+}
+
 fn query_process_path(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
     let mut buf = vec![0_u16; 1024];
@@ -477,21 +633,18 @@ fn query_process_path(pid: u32) -> Option<String> {
     }
 }
 
-fn find_child_process_path(parent_pid: u32) -> Option<String> {
+/// Traverses up to 3 process-tree levels under `launcher_pid` to locate the real game executable,
+/// skipping crash handlers, anti-cheat wrappers, and blacklisted helper processes (I8).
+fn find_game_descendant_path(launcher_pid: u32, blacklist: &[String]) -> Option<String> {
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };
+    let mut entries = Vec::new();
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut best = None;
     if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
         loop {
-            if entry.th32ParentProcessID == parent_pid {
-                if let Some(path) = query_process_path(entry.th32ProcessID) {
-                    best = Some(path);
-                    break;
-                }
-            }
+            entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
             if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
                 break;
             }
@@ -500,7 +653,45 @@ fn find_child_process_path(parent_pid: u32) -> Option<String> {
     unsafe {
         let _ = CloseHandle(snap);
     }
-    best
+
+    let mut frontier = vec![launcher_pid];
+    let mut fallback_path = None;
+
+    for _depth in 0..3 {
+        let mut next_frontier = Vec::new();
+        for &(pid, ppid) in &entries {
+            if pid == 0 || pid == launcher_pid || !frontier.contains(&ppid) {
+                continue;
+            }
+            next_frontier.push(pid);
+            let Some(path) = query_process_path(pid) else {
+                continue;
+            };
+            let exe_name = Path::new(&path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if is_blacklisted(&exe_name, blacklist) {
+                continue;
+            }
+            if !is_helper_exe(&exe_name)
+                && !KNOWN_LAUNCHERS
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(&exe_name))
+            {
+                return Some(path);
+            }
+            if fallback_path.is_none() {
+                fallback_path = Some(path);
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        frontier = next_frontier;
+    }
+
+    fallback_path
 }
 
 fn read_file_description(path: &str) -> Option<String> {
@@ -517,14 +708,14 @@ fn read_file_description(path: &str) -> Option<String> {
         return None;
     }
 
-    // Query translation table (`\VarFileInfo\Translation`).
+    let mut candidates = Vec::with_capacity(4);
     let trans_key: Vec<u16> = r"\VarFileInfo\Translation"
         .encode_utf16()
         .chain(Some(0))
         .collect();
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let mut len: u32 = 0;
-    let (lang, codepage) = if unsafe {
+    if unsafe {
         VerQueryValueW(
             buf.as_ptr() as *const c_void,
             trans_key.as_ptr(),
@@ -535,38 +726,46 @@ fn read_file_description(path: &str) -> Option<String> {
         && len >= 4
         && !ptr.is_null()
     {
-        let words = unsafe { std::slice::from_raw_parts(ptr as *const u16, 2) };
-        (words[0], words[1])
-    } else {
-        (0x0409, 0x04B0)
-    };
+        let pair_count = (len as usize) / 4;
+        let words = unsafe { std::slice::from_raw_parts(ptr as *const u16, pair_count * 2) };
+        for &[w0, w1] in words.as_chunks::<2>().0 {
+            candidates.push((w0, w1));
+        }
+    }
+    // Common fallbacks used by games with mismatched translation tables.
+    candidates.push((0x0409, 0x04B0));
+    candidates.push((0x0409, 0x04E4));
+    candidates.push((0x0000, 0x04B0));
 
-    let desc_key: Vec<u16> = format!(r"\StringFileInfo\{lang:04X}{codepage:04X}\FileDescription")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let mut desc_ptr: *mut c_void = std::ptr::null_mut();
-    let mut desc_len: u32 = 0;
-    if unsafe {
-        VerQueryValueW(
-            buf.as_ptr() as *const c_void,
-            desc_key.as_ptr(),
-            &mut desc_ptr,
-            &mut desc_len,
-        )
-    } == 0
-        || desc_ptr.is_null()
-        || desc_len == 0
-    {
-        return None;
+    for (lang, codepage) in candidates {
+        let desc_key: Vec<u16> =
+            format!(r"\StringFileInfo\{lang:04X}{codepage:04X}\FileDescription")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+        let mut desc_ptr: *mut c_void = std::ptr::null_mut();
+        let mut desc_len: u32 = 0;
+        if unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const c_void,
+                desc_key.as_ptr(),
+                &mut desc_ptr,
+                &mut desc_len,
+            )
+        } != 0
+            && !desc_ptr.is_null()
+            && desc_len > 0
+        {
+            let units =
+                unsafe { std::slice::from_raw_parts(desc_ptr as *const u16, desc_len as usize) };
+            let decoded = decode_utf16_description(units);
+            if !decoded.trim().is_empty() {
+                return Some(decoded);
+            }
+        }
     }
-    let units = unsafe { std::slice::from_raw_parts(desc_ptr as *const u16, desc_len as usize) };
-    let decoded = decode_utf16_description(units);
-    if decoded.trim().is_empty() {
-        None
-    } else {
-        Some(decoded)
-    }
+
+    None
 }
 
 #[link(name = "version")]
@@ -599,6 +798,15 @@ mod tests {
     }
 
     #[test]
+    fn helper_filter_rejects_anticheat_and_crashhandlers() {
+        assert!(is_helper_exe("UnityCrashHandler64.exe"));
+        assert!(is_helper_exe("EasyAntiCheat_EOS.exe"));
+        assert!(is_helper_exe("BEService_x64.exe"));
+        assert!(!is_helper_exe("cs2.exe"));
+        assert!(!is_helper_exe(" EldenRing.exe"));
+    }
+
+    #[test]
     fn fullscreen_coverage_threshold_is_95_percent() {
         let mon = RECT {
             left: 0,
@@ -621,5 +829,34 @@ mod tests {
             bottom: 720,
         };
         assert!(!is_fullscreen_coverage(small, mon));
+    }
+
+    #[test]
+    fn occlusion_decision_rules_cover_single_and_dual_monitor() {
+        // Alt+Tab to Chrome on SAME monitor -> Freeze (and stays Frozen!).
+        assert_eq!(
+            decide_tracked_game_action(true, false, true, true, false),
+            TrackedGameAction::Freeze
+        );
+        // Click Discord on SECOND monitor while game stays open on Monitor 1 -> KeepRecording!
+        assert_eq!(
+            decide_tracked_game_action(true, false, true, false, false),
+            TrackedGameAction::KeepRecording
+        );
+        // Game dialog belonging to SAME PID on same monitor -> KeepRecording!
+        assert_eq!(
+            decide_tracked_game_action(true, false, true, true, true),
+            TrackedGameAction::KeepRecording
+        );
+        // Game minimized -> Freeze even if freeze_on_occlusion is false!
+        assert_eq!(
+            decide_tracked_game_action(true, true, false, false, false),
+            TrackedGameAction::Freeze
+        );
+        // Game closed -> GameExited!
+        assert_eq!(
+            decide_tracked_game_action(false, false, true, false, false),
+            TrackedGameAction::GameExited
+        );
     }
 }

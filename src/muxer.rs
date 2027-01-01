@@ -235,6 +235,60 @@ pub fn write_mp4_atomic(dest: &Path, snapshot: &ClipSnapshot) -> Result<MuxStats
     }
 }
 
+/// Enforces `max_disk_quota_gb` across `output_dir` (and 1-level game subfolders) by pruning the
+/// oldest `clip_*.mp4` replay files until `total_bytes + incoming_bytes <= quota_bytes`.
+pub fn enforce_disk_quota(output_dir: &Path, max_quota_gb: u64, incoming_bytes: u64) {
+    let quota_bytes = max_quota_gb.saturating_mul(1024 * 1024 * 1024);
+    if quota_bytes == 0 || !output_dir.exists() {
+        return;
+    }
+
+    let mut clips: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut collect_dir = |dir: &Path| {
+        let Ok(entries) = fs::read_dir(to_long_path(dir)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("clip_") && name_str.ends_with(".mp4") {
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    clips.push((mtime, meta.len(), path));
+                }
+            }
+        }
+    };
+
+    collect_dir(output_dir);
+    if let Ok(top) = fs::read_dir(to_long_path(output_dir)) {
+        for entry in top.flatten() {
+            if entry.metadata().is_ok_and(|m| m.is_dir()) {
+                collect_dir(&entry.path());
+            }
+        }
+    }
+
+    let mut total: u64 = clips.iter().map(|(_, len, _)| *len).sum();
+    if total.saturating_add(incoming_bytes) <= quota_bytes {
+        return;
+    }
+
+    clips.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in clips {
+        if total.saturating_add(incoming_bytes) <= quota_bytes {
+            break;
+        }
+        if fs::remove_file(to_long_path(&path)).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 /// Writes `snapshot` as a faststart ISO-BMFF MP4 stream in 2 in-memory header passes plus one
 /// sequential payload pass.
 #[allow(dead_code)]
@@ -660,7 +714,7 @@ fn build_tkhd(track_id: u32, duration: u32, width: u32, height: u32, is_audio: b
     body.extend_from_slice(&duration.to_be_bytes());
     body.extend_from_slice(&[0_u8; 8]); // reserved
     body.extend_from_slice(&0_u16.to_be_bytes()); // layer
-    let alt_group: u16 = if is_audio { 1 } else { 0 };
+    let alt_group: u16 = 0;
     body.extend_from_slice(&alt_group.to_be_bytes());
     let volume: u16 = if is_audio { 0x0100 } else { 0 };
     body.extend_from_slice(&volume.to_be_bytes());
@@ -828,12 +882,13 @@ fn build_video_stsd(cfg: &crate::buffer::VideoTrackConfig) -> Result<Vec<u8>, Mu
 #[allow(dead_code)]
 fn build_avcc(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Vec<u8> {
     let sps0 = &sps_list[0];
+    let profile_idc = sps0[1];
     let mut body = vec![
-        1,       // configurationVersion
-        sps0[1], // AVCProfileIndication
-        sps0[2], // profile_compatibility
-        sps0[3], // AVCLevelIndication
-        0xFF,    // 0xFC reserved + 3 (4-byte NAL length)
+        1,           // configurationVersion
+        profile_idc, // AVCProfileIndication
+        sps0[2],     // profile_compatibility
+        sps0[3],     // AVCLevelIndication
+        0xFF,        // 0xFC reserved + 3 (4-byte NAL length)
         0xE0 | (sps_list.len() as u8),
     ];
     for sps in sps_list {
@@ -845,11 +900,25 @@ fn build_avcc(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Vec<u8> {
         body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
         body.extend_from_slice(pps);
     }
+    // Per ISO/IEC 14496-15 §5.3.3.1.2, High/4:2:2/4:4:4 profiles carry chroma & bit-depth trailer.
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 134 | 138 | 139
+    ) {
+        body.extend_from_slice(&[
+            0xFD, // 111111 reserved + chroma_format_idc = 1 (4:2:0)
+            0xF8, // 11111 reserved + bit_depth_luma_minus8 = 0
+            0xF8, // 11111 reserved + bit_depth_chroma_minus8 = 0
+            0x00, // numOfSequenceParameterSetExt = 0
+        ]);
+    }
     wrap_box(b"avcC", &body)
 }
 
 #[allow(dead_code)]
 struct HevcPtl {
+    num_temporal_layers: u8,
+    temporal_id_nested: u8,
     general_profile_space_tier_idc: u8,
     general_profile_compatibility_flags: [u8; 4],
     general_constraint_indicator_flags: [u8; 6],
@@ -883,12 +952,16 @@ fn parse_hevc_sps_ptl(sps: &[u8]) -> Result<HevcPtl, MuxError> {
         ));
     }
 
+    let max_sub_layers_minus1 = (rbsp[0] >> 1) & 0x07;
+    let temporal_id_nested = rbsp[0] & 0x01;
     let mut compat = [0_u8; 4];
     compat.copy_from_slice(&rbsp[2..6]);
     let mut constraints = [0_u8; 6];
     constraints.copy_from_slice(&rbsp[6..12]);
 
     Ok(HevcPtl {
+        num_temporal_layers: max_sub_layers_minus1 + 1,
+        temporal_id_nested,
         general_profile_space_tier_idc: rbsp[1],
         general_profile_compatibility_flags: compat,
         general_constraint_indicator_flags: constraints,
@@ -914,7 +987,9 @@ fn build_hvcc(
     body.push(0xF8); // bitDepthLumaMinus8 = 0
     body.push(0xF8); // bitDepthChromaMinus8 = 0
     body.extend_from_slice(&0_u16.to_be_bytes()); // avgFrameRate
-    body.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lenSize-1=3
+    let packed_layers =
+        ((ptl.num_temporal_layers & 0x07) << 3) | ((ptl.temporal_id_nested & 0x01) << 2) | 0x03;
+    body.push(packed_layers);
     body.push(3); // numOfArrays: VPS, SPS, PPS
 
     for (nal_type, list) in [(32_u8, vps_list), (33_u8, sps_list), (34_u8, pps_list)] {
@@ -1370,6 +1445,31 @@ mod tests {
     }
 
     #[test]
+    fn disk_quota_prunes_oldest_clips_only() {
+        let dir = std::env::temp_dir().join(format!("clipash_quota_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("Valorant");
+        fs::create_dir_all(&sub).unwrap();
+
+        let old_clip = dir.join("clip_100_Clip.mp4");
+        let mid_clip = sub.join("clip_200_Valorant.mp4");
+        let user_note = dir.join("notes.txt");
+
+        fs::write(&old_clip, vec![0_u8; 600 * 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&mid_clip, vec![0_u8; 600 * 1024]).unwrap();
+        fs::write(&user_note, b"keep me").unwrap();
+
+        let one_gib = 1024 * 1024 * 1024_u64;
+        enforce_disk_quota(&dir, 1, one_gib - 700 * 1024);
+
+        assert!(!old_clip.exists(), "oldest clip should be pruned");
+        assert!(mid_clip.exists(), "newer clip should remain");
+        assert!(user_note.exists(), "non-clip files must never be touched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn real_h264_aac_mp4_validates_with_ffmpeg_and_ffprobe() {
         let has_ffmpeg = Command::new("ffmpeg")
             .arg("-version")
@@ -1543,6 +1643,19 @@ mod tests {
         assert_eq!(stdout.matches("codec_name=aac").count(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn avcc_high_profile_includes_extension_trailer_and_tkhd_alt_group_zero() {
+        let avcc_high = build_avcc(&[vec![0x67, 100, 0x00, 0x2A]], &[vec![0x68, 0xEE]]);
+        assert_eq!(&avcc_high[avcc_high.len() - 4..], &[0xFD, 0xF8, 0xF8, 0x00]);
+
+        let avcc_main = build_avcc(&[vec![0x67, 77, 0x00, 0x2A]], &[vec![0x68, 0xEE]]);
+        assert_ne!(&avcc_main[avcc_main.len() - 4..], &[0xFD, 0xF8, 0xF8, 0x00]);
+
+        let tkhd_audio = build_tkhd(2, 90_000, 0, 0, true);
+        // `alternate_group` lives at byte offset 8 (header) + 34 = 42..44 inside `tkhd` v0.
+        assert_eq!(&tkhd_audio[42..44], &[0, 0]);
     }
 
     fn parse_adts_frames(data: &[u8]) -> Vec<Vec<u8>> {

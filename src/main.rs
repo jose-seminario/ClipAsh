@@ -28,11 +28,11 @@ use encode::mf_audio::MfAacEncoder;
 use encode::mf_video::MfVideoEncoder;
 use encode::{EncoderProfileCache, MfSession};
 use hotkey::HotkeyHandle;
-use muxer::write_mp4_atomic;
+use muxer::{enforce_disk_quota, write_mp4_atomic};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -46,9 +46,14 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 
+/// Maximum `clipash.log` size (1 MiB) before automatic rotation to `clipash.old.log`.
+const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024;
+
 struct SaveRequest {
     outcome: SnapshotOutcome,
     game_name: String,
+    output_dir: PathBuf,
+    max_disk_quota_gb: Option<u64>,
 }
 
 fn main() -> Result<()> {
@@ -64,7 +69,8 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("diag_clip.mp4"));
             let codec_override = args.get(4).map(String::as_str);
             let backend_pref = parse_backend_pref(args.get(5).map(String::as_str));
-            return run_diag_record(secs, out_path, codec_override, backend_pref);
+            let record_mic = args.get(6).map(String::as_str) == Some("mic");
+            return run_diag_record(secs, out_path, codec_override, backend_pref, record_mic);
         }
         Some("--probe-priming") => return run_probe_priming(),
         Some("--sync-test") => {
@@ -108,6 +114,8 @@ fn main() -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let paused = Arc::new(AtomicBool::new(matches!(cfg.mode, CaptureMode::Paused)));
     let frozen_by_detector = Arc::new(AtomicBool::new(!matches!(cfg.mode, CaptureMode::AlwaysOn)));
+    let detected_monitor_idx = Arc::new(AtomicU32::new(0));
+    let pipeline_restart_needed = Arc::new(AtomicBool::new(false));
     let active_game_name = Arc::new(Mutex::new("Clip".to_string()));
     let last_saved_clip = Arc::new(Mutex::new(None::<PathBuf>));
     let last_save_at = Arc::new(Mutex::new(None::<Instant>));
@@ -116,26 +124,19 @@ fn main() -> Result<()> {
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
     let (hotkey_tx, hotkey_rx) = mpsc::channel::<()>();
 
-    let hotkey_spec = cfg.hotkey_spec().expect("validated hotkey");
-    let output_dir = resolve_output_dir(&cfg.output_dir);
+    let initial_hotkey_spec = cfg.hotkey_spec().expect("validated hotkey");
 
     let running_for_workers = Arc::clone(&running);
     let handles = run_tray_loop(tray_tx, move |notifier| {
         // Install event-driven foreground window hook on the Win32 message thread (I9).
         let fg_hook = ForegroundHook::install();
 
-        let err_notifier = notifier.clone();
-        let hotkey_handle = HotkeyHandle::spawn(hotkey_spec, hotkey_tx, move |msg| {
-            err_notifier.notify("Clipash — Hotkey", &msg, true);
-        });
-
         // Start muxer worker thread.
         let mux_notifier = notifier.clone();
-        let mux_dir = output_dir.clone();
         let mux_last_clip = Arc::clone(&last_saved_clip);
         let mux_thread = thread::Builder::new()
             .name("clipash-muxer".to_string())
-            .spawn(move || muxer_worker(save_rx, mux_dir, mux_last_clip, mux_notifier))
+            .spawn(move || muxer_worker(save_rx, mux_last_clip, mux_notifier))
             .expect("spawn muxer thread");
 
         // Start capture + encode + audio pipeline thread.
@@ -144,6 +145,8 @@ fn main() -> Result<()> {
         let pipe_running = Arc::clone(&running_for_workers);
         let pipe_paused = Arc::clone(&paused);
         let pipe_det_frozen = Arc::clone(&frozen_by_detector);
+        let pipe_det_mon = Arc::clone(&detected_monitor_idx);
+        let pipe_restart = Arc::clone(&pipeline_restart_needed);
         let pipe_notifier = notifier.clone();
         let pipe_thread = thread::Builder::new()
             .name("clipash-capture".to_string())
@@ -155,31 +158,45 @@ fn main() -> Result<()> {
                     pipe_running,
                     pipe_paused,
                     pipe_det_frozen,
+                    pipe_det_mon,
+                    pipe_restart,
                     pipe_notifier,
                     BackendPreference::Auto,
                 );
             })
             .expect("spawn capture thread");
 
-        // Coordinator thread: hotkey, tray commands, config hot-reload, and game detector.
+        // Coordinator thread: hotkey lifecycle, tray commands, config hot-reload, and game detector.
         let coord_running = Arc::clone(&running_for_workers);
         let coord_paused = Arc::clone(&paused);
         let coord_det_frozen = Arc::clone(&frozen_by_detector);
+        let coord_det_mon = Arc::clone(&detected_monitor_idx);
+        let coord_restart = Arc::clone(&pipeline_restart_needed);
         let coord_game_name = Arc::clone(&active_game_name);
         let coord_ring = Arc::clone(&ring);
         let coord_cfg_store = Arc::clone(&cfg_store);
         let coord_last_save = Arc::clone(&last_save_at);
         let coord_last_clip = Arc::clone(&last_saved_clip);
-        let coord_dir = output_dir.clone();
         let coord_notifier = notifier.clone();
         let coord_thread = thread::Builder::new()
             .name("clipash-coord".to_string())
             .spawn(move || {
+                let err_notifier = coord_notifier.clone();
+                let mut active_hotkey_spec = initial_hotkey_spec;
+                let mut hotkey_handle = Some(HotkeyHandle::spawn(
+                    active_hotkey_spec,
+                    hotkey_tx.clone(),
+                    move |msg| {
+                        err_notifier.notify("Clipash — Hotkey", &msg, true);
+                    },
+                ));
+
                 let mut detector = GameDetector::new();
                 let mut last_cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
                 let mut pending_reload_at: Option<Instant> = None;
+                let mut last_expiry_tick = Instant::now();
 
-                let trigger_save = || {
+                let trigger_save = |cfg_snap: &Config| {
                     {
                         let mut last = coord_last_save.lock().unwrap();
                         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -194,6 +211,8 @@ fn main() -> Result<()> {
                             let _ = save_tx.send(SaveRequest {
                                 outcome: out,
                                 game_name,
+                                output_dir: resolve_output_dir(&cfg_snap.output_dir),
+                                max_disk_quota_gb: cfg_snap.max_disk_quota_gb,
                             });
                         }
                         None => {
@@ -211,6 +230,13 @@ fn main() -> Result<()> {
                         break;
                     }
 
+                    // Periodically release expired frozen/previous ring buffers even when no clip
+                    // is saved (prevents holding RAM indefinitely after game exit).
+                    if last_expiry_tick.elapsed() >= Duration::from_secs(1) {
+                        last_expiry_tick = Instant::now();
+                        coord_ring.lock().unwrap().expire_if_due(last_expiry_tick);
+                    }
+
                     // Hot-reload config.toml with 200 ms debounce (I10).
                     let cur_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
                     if cur_mtime != last_cfg_mtime {
@@ -220,6 +246,7 @@ fn main() -> Result<()> {
                     if pending_reload_at.is_some_and(|t| Instant::now() >= t) {
                         pending_reload_at = None;
                         if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                            let prev_cfg = coord_cfg_store.lock().unwrap().current();
                             let res = coord_cfg_store.lock().unwrap().reload_from_str(&raw);
                             match res {
                                 Ok(new_cfg) => {
@@ -227,6 +254,29 @@ fn main() -> Result<()> {
                                         .lock()
                                         .unwrap()
                                         .set_clip_duration_secs(new_cfg.clip_duration_secs);
+
+                                    // Re-register global hotkey if changed.
+                                    if let Ok(new_spec) = new_cfg.hotkey_spec() {
+                                        if new_spec != active_hotkey_spec {
+                                            drop(hotkey_handle.take());
+                                            active_hotkey_spec = new_spec;
+                                            let err_n = coord_notifier.clone();
+                                            hotkey_handle = Some(HotkeyHandle::spawn(
+                                                new_spec,
+                                                hotkey_tx.clone(),
+                                                move |msg| {
+                                                    err_n.notify("Clipash — Hotkey", &msg, true);
+                                                },
+                                            ));
+                                        }
+                                    }
+
+                                    // Rebuild capture/encoder session if media parameters changed.
+                                    if pipeline_params_changed(&prev_cfg, &new_cfg) {
+                                        coord_restart.store(true, Ordering::Release);
+                                    }
+                                    detector.mark_dirty();
+
                                     log_line("config.toml hot-reloaded OK");
                                     coord_notifier.notify(
                                         "Clipash",
@@ -249,8 +299,21 @@ fn main() -> Result<()> {
                         CaptureMode::Auto => {
                             if let Some(state) = detector.poll(&cur_cfg) {
                                 match state {
-                                    DetectorState::Recording { game_name, .. } => {
-                                        log_line(&format!("detector -> Recording('{game_name}')"));
+                                    DetectorState::Recording {
+                                        game_name,
+                                        monitor_index,
+                                        ..
+                                    } => {
+                                        log_line(&format!(
+                                            "detector -> Recording('{game_name}', mon={monitor_index})"
+                                        ));
+                                        let prev_mon =
+                                            coord_det_mon.swap(monitor_index, Ordering::AcqRel);
+                                        if prev_mon != monitor_index
+                                            && matches!(cur_cfg.monitor, MonitorTarget::Auto)
+                                        {
+                                            coord_restart.store(true, Ordering::Release);
+                                        }
                                         *coord_game_name.lock().unwrap() = game_name;
                                         coord_det_frozen.store(false, Ordering::Release);
                                     }
@@ -272,16 +335,18 @@ fn main() -> Result<()> {
                             coord_det_frozen.store(false, Ordering::Release);
                         }
                         CaptureMode::Paused => {
-                            coord_det_frozen.store(true, Ordering::Release);
+                            if !coord_det_frozen.swap(true, Ordering::AcqRel) {
+                                coord_ring.lock().unwrap().freeze(Instant::now());
+                            }
                         }
                     }
 
                     while let Ok(()) = hotkey_rx.try_recv() {
-                        trigger_save();
+                        trigger_save(&cur_cfg);
                     }
                     while let Ok(cmd) = tray_rx.try_recv() {
                         match cmd {
-                            TrayCommand::SaveClip => trigger_save(),
+                            TrayCommand::SaveClip => trigger_save(&cur_cfg),
                             TrayCommand::TogglePause => {
                                 let now_paused = !coord_paused.load(Ordering::Acquire);
                                 coord_paused.store(now_paused, Ordering::Release);
@@ -298,8 +363,9 @@ fn main() -> Result<()> {
                                 if let Some(path) = maybe_clip {
                                     thread::spawn(move || match compress_for_discord(&path) {
                                         Ok(out) => {
-                                            let mb = fs::metadata(&out)
-                                                .map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0));
+                                            let mb = fs::metadata(&out).map_or(0.0, |m| {
+                                                m.len() as f64 / (1024.0 * 1024.0)
+                                            });
                                             let name = out
                                                 .file_name()
                                                 .map(|s| s.to_string_lossy().to_string())
@@ -322,7 +388,9 @@ fn main() -> Result<()> {
                                     );
                                 }
                             }
-                            TrayCommand::OpenClipsFolder => open_folder(&coord_dir),
+                            TrayCommand::OpenClipsFolder => {
+                                open_folder(&resolve_output_dir(&cur_cfg.output_dir));
+                            }
                             TrayCommand::Quit => {
                                 coord_running.store(false, Ordering::Release);
                             }
@@ -330,6 +398,8 @@ fn main() -> Result<()> {
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
+
+                drop(hotkey_handle);
             })
             .expect("spawn coordinator thread");
 
@@ -346,19 +416,12 @@ fn main() -> Result<()> {
             );
         }
 
-        (
-            fg_hook,
-            hotkey_handle,
-            coord_thread,
-            pipe_thread,
-            mux_thread,
-        )
+        (fg_hook, coord_thread, pipe_thread, mux_thread)
     });
 
     running.store(false, Ordering::Release);
     let res = match handles {
-        Ok((fg_hook, hotkey_handle, coord_thread, pipe_thread, mux_thread)) => {
-            drop(hotkey_handle);
+        Ok((fg_hook, coord_thread, pipe_thread, mux_thread)) => {
             drop(fg_hook);
             let _ = coord_thread.join();
             let _ = pipe_thread.join();
@@ -371,6 +434,15 @@ fn main() -> Result<()> {
         let _ = CloseHandle(mutex);
     }
     res
+}
+
+fn pipeline_params_changed(old: &Config, new: &Config) -> bool {
+    old.monitor != new.monitor
+        || old.fps != new.fps
+        || old.video_codec != new.video_codec
+        || old.video_bitrate_mbps != new.video_bitrate_mbps
+        || old.audio_bitrate_kbps != new.audio_bitrate_kbps
+        || old.record_mic != new.record_mic
 }
 
 fn parse_backend_pref(arg: Option<&str>) -> BackendPreference {
@@ -408,10 +480,14 @@ fn run_diag_record(
     out_path: PathBuf,
     codec_override: Option<&str>,
     backend_pref: BackendPreference,
+    record_mic_override: bool,
 ) -> Result<()> {
     let clock = MasterClock::new()?;
     let (mut cfg, _) = load_or_create_config();
     cfg.clip_duration_secs = (secs as u32).clamp(5, 120);
+    if record_mic_override {
+        cfg.record_mic = true;
+    }
     match codec_override {
         Some("hevc") => cfg.video_codec = VideoCodecPref::Hevc,
         Some("h264") => cfg.video_codec = VideoCodecPref::H264,
@@ -424,19 +500,24 @@ fn run_diag_record(
     let running = Arc::new(AtomicBool::new(true));
     let paused = Arc::new(AtomicBool::new(false));
     let det_frozen = Arc::new(AtomicBool::new(false));
+    let det_mon = Arc::new(AtomicU32::new(0));
+    let restart = Arc::new(AtomicBool::new(false));
     let notifier = TrayNotifier::noop();
 
     log_line(&format!(
-        "diag-record start: secs={secs} out={} qpf={} os_build={} backend={backend_pref:?}",
+        "diag-record start: secs={secs} out={} qpf={} os_build={} backend={backend_pref:?} mic={}",
         out_path.display(),
         clock.frequency(),
-        windows_build_number()
+        windows_build_number(),
+        cfg.record_mic
     ));
 
     let pipe_ring = Arc::clone(&ring);
     let pipe_running = Arc::clone(&running);
     let pipe_paused = Arc::clone(&paused);
     let pipe_det_frozen = Arc::clone(&det_frozen);
+    let pipe_det_mon = Arc::clone(&det_mon);
+    let pipe_restart = Arc::clone(&restart);
     let pipe_thread = thread::spawn(move || {
         capture_pipeline_loop(
             clock,
@@ -445,6 +526,8 @@ fn run_diag_record(
             pipe_running,
             pipe_paused,
             pipe_det_frozen,
+            pipe_det_mon,
+            pipe_restart,
             notifier,
             backend_pref,
         );
@@ -490,7 +573,7 @@ fn run_sync_test(secs: u64, out_path: PathBuf, backend_pref: BackendPreference) 
     let stim_handle = sync_harness::spawn_stimulus_window(secs + 1, clock, Arc::clone(&stim_done));
     thread::sleep(Duration::from_millis(300));
 
-    let rec_res = run_diag_record(secs, out_path.clone(), Some("h264"), backend_pref);
+    let rec_res = run_diag_record(secs, out_path.clone(), Some("h264"), backend_pref, false);
     stim_done.store(true, Ordering::Release);
     let _ = stim_handle.join();
     rec_res?;
@@ -520,6 +603,8 @@ fn capture_pipeline_loop(
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     detector_frozen: Arc<AtomicBool>,
+    detected_monitor_idx: Arc<AtomicU32>,
+    pipeline_restart_needed: Arc<AtomicBool>,
     notifier: TrayNotifier,
     backend_pref: BackendPreference,
 ) {
@@ -550,14 +635,15 @@ fn capture_pipeline_loop(
     };
 
     while running.load(Ordering::Acquire) {
-        let cfg = (*cfg_store.lock().unwrap().current()).clone();
         if paused.load(Ordering::Acquire) || detector_frozen.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
+        pipeline_restart_needed.store(false, Ordering::Release);
+        let cfg = (*cfg_store.lock().unwrap().current()).clone();
 
         let monitor_idx = match cfg.monitor {
-            MonitorTarget::Auto => None,
+            MonitorTarget::Auto => Some(detected_monitor_idx.load(Ordering::Acquire)),
             MonitorTarget::Index(i) => Some(i),
         };
         let frame_period_hns = HNS_PER_SEC / i64::from(cfg.fps.max(1));
@@ -616,7 +702,7 @@ fn capture_pipeline_loop(
             .effective_video_bitrate_mbps(cap.width(), cap.height())
             .saturating_mul(1_000_000);
         log_line(&format!(
-            "capture session: backend={} adapter='{}' res={}x{} hevc_supported={} codec={codec:?} bitrate={}bps",
+            "capture session: backend={} mon={monitor_idx:?} adapter='{}' res={}x{} hevc_supported={} codec={codec:?} bitrate={}bps",
             cap.name(), ai.description, cap.width(), cap.height(), hevc_supported, bitrate_bps
         ));
 
@@ -674,11 +760,20 @@ fn capture_pipeline_loop(
                 }
             };
         let mut mic_audio = if cfg.record_mic {
-            WasapiCapture::open(false).ok()
+            match WasapiCapture::open(false) {
+                Ok(a) => {
+                    log_line("WASAPI mic opened OK");
+                    Some(a)
+                }
+                Err(e) => {
+                    log_line(&format!("WASAPI mic unavailable: {e}"));
+                    None
+                }
+            }
         } else {
             None
         };
-        let mut mic_enc = if cfg.record_mic {
+        let mut mic_enc = if mic_audio.is_some() {
             MfAacEncoder::new(48_000, 2, cfg.audio_bitrate_kbps * 1_000, cached_priming).ok()
         } else {
             None
@@ -698,10 +793,12 @@ fn capture_pipeline_loop(
         let mut next_tick_hns = session_start_hns.as_hns();
         let mut logged_v1_audio = false;
         let mut total_audio_pkts: u64 = 0;
+        let mut total_mic_pkts: u64 = 0;
 
         while running.load(Ordering::Acquire)
             && !paused.load(Ordering::Acquire)
             && !detector_frozen.load(Ordering::Acquire)
+            && !pipeline_restart_needed.load(Ordering::Acquire)
         {
             let acquired = cap.acquire_frame(&clock, 0);
             let now_ts = clock.now_hns().unwrap_or(HnsTimestamp(next_tick_hns));
@@ -812,6 +909,7 @@ fn capture_pipeline_loop(
                         for (pcm, ts) in blocks {
                             if let Ok(pkts) = enc.encode_f32(&pcm, ts) {
                                 for p in pkts {
+                                    total_mic_pkts += 1;
                                     guard.push_audio(mic_idx, p);
                                 }
                             }
@@ -847,7 +945,7 @@ fn capture_pipeline_loop(
             ));
         }
         log_line(&format!(
-            "capture session ended: backend={} game_audio_pkts={total_audio_pkts}",
+            "capture session ended: backend={} game_audio_pkts={total_audio_pkts} mic_pkts={total_mic_pkts}",
             cap.name()
         ));
         if !running.load(Ordering::Acquire) {
@@ -867,16 +965,23 @@ fn capture_pipeline_loop(
 
 fn muxer_worker(
     rx: Receiver<SaveRequest>,
-    output_dir: PathBuf,
     last_saved_clip: Arc<Mutex<Option<PathBuf>>>,
     notifier: TrayNotifier,
 ) {
     while let Ok(req) = rx.recv() {
+        if let Some(quota_gb) = req.max_disk_quota_gb {
+            enforce_disk_quota(
+                &req.output_dir,
+                quota_gb,
+                req.outcome.snapshot.total_payload_bytes(),
+            );
+        }
+
         let slug = sanitize_ntfs_name(&req.game_name);
         let game_dir = if slug.eq_ignore_ascii_case("Clip") {
-            output_dir.clone()
+            req.output_dir.clone()
         } else {
-            output_dir.join(&slug)
+            req.output_dir.join(&slug)
         };
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -942,6 +1047,11 @@ fn log_line(msg: &str) {
         let log_dir = PathBuf::from(local).join("Clipash").join("logs");
         let _ = fs::create_dir_all(&log_dir);
         let log_file = log_dir.join("clipash.log");
+        if fs::metadata(&log_file).is_ok_and(|m| m.len() >= MAX_LOG_FILE_BYTES) {
+            let old_file = log_dir.join("clipash.old.log");
+            let _ = fs::remove_file(&old_file);
+            let _ = fs::rename(&log_file, &old_file);
+        }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file) {
             let _ = f.write_all(line.as_bytes());
         }
