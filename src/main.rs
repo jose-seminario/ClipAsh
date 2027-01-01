@@ -7,6 +7,7 @@ mod clock;
 mod compress;
 mod config;
 mod detector;
+mod diagnostics;
 mod encode;
 mod hotkey;
 mod muxer;

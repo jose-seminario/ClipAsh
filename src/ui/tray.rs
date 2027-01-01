@@ -1,7 +1,7 @@
 //! Native Win32 system tray icon (`Shell_NotifyIconW`) with context menu and on-demand Win32
 //! Settings & Control Panel.
 
-use super::settings::show_settings_window;
+use super::settings::{show_requirements_window, show_settings_window};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use windows::core::{w, PCWSTR};
@@ -29,6 +29,7 @@ const ID_CMD_TOGGLE_PAUSE: usize = 1002;
 const ID_CMD_COMPRESS_LAST: usize = 1003;
 const ID_CMD_OPEN_CLIPS: usize = 1004;
 const ID_CMD_QUIT: usize = 1005;
+const ID_CMD_REQUIREMENTS: usize = 1006;
 
 /// Commands sent from the tray context menu or settings panel to the orchestrator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,7 @@ struct TrayContext {
     tx: Sender<TrayCommand>,
     config_path: PathBuf,
     settings_hwnd: Option<HWND>,
+    req_hwnd: Option<HWND>,
     taskbar_created_msg: u32,
     icon: HICON,
 }
@@ -120,6 +122,7 @@ pub fn run_tray_loop<R>(
         tx,
         config_path,
         settings_hwnd: None,
+        req_hwnd: None,
         taskbar_created_msg,
         icon,
     }));
@@ -172,6 +175,11 @@ pub fn run_tray_loop<R>(
         if let Some(sh) = ctx.settings_hwnd.take() {
             if IsWindow(Some(sh)).as_bool() {
                 let _ = DestroyWindow(sh);
+            }
+        }
+        if let Some(rh) = ctx.req_hwnd.take() {
+            if IsWindow(Some(rh)).as_bool() {
+                let _ = DestroyWindow(rh);
             }
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -230,6 +238,14 @@ unsafe extern "system" fn tray_wnd_proc(
                     );
                     return LRESULT(0);
                 }
+                if id == ID_CMD_REQUIREMENTS {
+                    let out_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("Clips")))
+                        .unwrap_or_else(|| PathBuf::from("Clips"));
+                    show_requirements_window(&mut ctx.req_hwnd, out_dir);
+                    return LRESULT(0);
+                }
                 let cmd = match id {
                     ID_CMD_SAVE_CLIP => Some(TrayCommand::SaveClip),
                     ID_CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
@@ -274,6 +290,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
         MF_STRING,
         ID_CMD_OPEN_PANEL,
         w!("Panel y Ajustes de ClipAsh..."),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_CMD_REQUIREMENTS,
+        w!("Requisitos del PC..."),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_CMD_SAVE_CLIP, w!("Guardar clip ahora"));
