@@ -162,9 +162,16 @@ impl MfVideoEncoder {
                     &CODECAPI_AVEncMPVDefaultBPictureCount,
                     &VARIANT::from(0_u32),
                 );
-                // Prioritize maximum encoding quality (100 = best NVENC/VCN/QSV quality).
-                let _ = codec_api
-                    .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(100_u32));
+                // Balance quality vs real-time throughput so HEVC and high-FPS (120/144/240)
+                // never fall behind on mid-range GPUs (at 45–250 Mbps, 45–90 is visually peak).
+                let qvs: u32 = match (codec, fps) {
+                    (VideoCodec::H264, 0..=60) => 90,
+                    (VideoCodec::H264, _) => 70,
+                    (VideoCodec::Hevc, 0..=60) => 70,
+                    (VideoCodec::Hevc, _) => 45,
+                };
+                let _ =
+                    codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
                 let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             }
         }

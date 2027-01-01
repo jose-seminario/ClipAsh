@@ -474,8 +474,33 @@ fn plan_layout(snapshot: &ClipSnapshot) -> (VideoPlan, Vec<AudioPlan>, Vec<Plann
     let mut video_stsz = Vec::with_capacity(snapshot.video_packets.len());
     let mut video_duration_mdhd: u64 = 0;
 
+    let base_video_hns = snapshot.video_packets[0].qpc_hns;
+    let mut prev_real_delta: Option<u32> = None;
+
     for (idx, pkt) in snapshot.video_packets.iter().enumerate() {
-        let delta = hns_to_timescale_rounded(pkt.duration_hns, MOVIE_TIMESCALE).max(1);
+        let nominal_delta = hns_to_timescale_rounded(pkt.duration_hns, MOVIE_TIMESCALE).max(1);
+        let delta = if let Some(next_pkt) = snapshot.video_packets.get(idx + 1) {
+            let elapsed_hns = next_pkt.qpc_hns.delta_hns(base_video_hns).max(0);
+            let target_end = hns_to_timescale_u64(elapsed_hns, MOVIE_TIMESCALE);
+            let nominal_end = video_duration_mdhd.saturating_add(u64::from(nominal_delta));
+            let drift = target_end as i64 - nominal_end as i64;
+            let deadband = i64::from(nominal_delta) * 3 / 4;
+            let chosen = if drift > deadband {
+                // Encoder lagged or dropped frames: stretch delta upward to real QPC time
+                // (never below `nominal_delta`, keeping DTS strictly monotonic and CFR-clean
+                // when the GPU keeps up, while preventing 2x/3x fast-forward when lagging!).
+                target_end
+                    .saturating_sub(video_duration_mdhd)
+                    .clamp(u64::from(nominal_delta), u64::from(MOVIE_TIMESCALE) * 5)
+                    as u32
+            } else {
+                nominal_delta
+            };
+            prev_real_delta = Some(chosen);
+            chosen
+        } else {
+            prev_real_delta.unwrap_or(nominal_delta).max(1)
+        };
         push_stts(&mut video_stts, delta);
         video_duration_mdhd += u64::from(delta);
         if pkt.is_keyframe {
@@ -638,6 +663,15 @@ fn compress_stsc(samples_per_chunk: &[u32]) -> Vec<(u32, u32, u32)> {
         }
     }
     out
+}
+
+#[allow(dead_code)]
+fn hns_to_timescale_u64(hns: i64, timescale: u32) -> u64 {
+    if hns <= 0 {
+        return 0;
+    }
+    let num = i128::from(hns) * i128::from(timescale) + i128::from(HNS_PER_SEC) / 2;
+    (num / i128::from(HNS_PER_SEC)).clamp(0, i128::from(u64::MAX)) as u64
 }
 
 #[allow(dead_code)]
@@ -1510,6 +1544,34 @@ mod tests {
         assert!(mid_clip.exists(), "newer clip should remain");
         assert!(user_note.exists(), "non-clip files must never be touched");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_frames_preserve_realtime_duration_and_never_speed_up() {
+        // Simulate a GPU set to 120 FPS (nominal 8.33 ms/frame) that only managed 40 FPS
+        // (25 ms between real QPC timestamps) over a 60 s clip (2400 frames).
+        // Previously this produced a 20 s video at 3x speed that froze for 40 s!
+        let mut snap = synthetic_snapshot();
+        snap.video_config.fps = 120;
+        let nominal_hns = HNS_PER_SEC / 120; // 83_333
+        let real_step_hns = HNS_PER_SEC / 40; // 250_000 (40 FPS actual)
+        snap.video_packets = (0..2400_i64)
+            .map(|i| EncodedPacket {
+                qpc_hns: HnsTimestamp(i * real_step_hns),
+                duration_hns: nominal_hns,
+                is_keyframe: i % 40 == 0,
+                data: Arc::from(vec![0, 0, 0, 2, 0x65, 0x88]),
+            })
+            .collect();
+        snap.t0_hns = HnsTimestamp(0);
+        snap.end_hns = HnsTimestamp(2400 * real_step_hns);
+
+        let (v_plan, _, _, _) = plan_layout(&snap);
+        let dur_secs = v_plan.duration_mdhd as f64 / f64::from(MOVIE_TIMESCALE);
+        assert!(
+            (dur_secs - 60.0).abs() < 0.1,
+            "video must stay ~60.0 s real-time (got {dur_secs:.3} s, not 20 s at 3x speed)"
+        );
     }
 
     #[test]

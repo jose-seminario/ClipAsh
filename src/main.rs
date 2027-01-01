@@ -915,6 +915,10 @@ fn capture_pipeline_loop(
         let mut logged_v1_audio = false;
         let mut total_audio_pkts: u64 = 0;
         let mut total_mic_pkts: u64 = 0;
+        let mut perf_window_start = Instant::now();
+        let mut perf_window_frames: u32 = 0;
+        let mut slow_windows: u32 = 0;
+        let mut warned_slow_gpu = false;
 
         while running.load(Ordering::Acquire)
             && !paused.load(Ordering::Acquire)
@@ -950,8 +954,11 @@ fn capture_pipeline_loop(
                     break;
                 }
             };
+            let min_step = (frame_period_hns / 2).max(1);
             let frame_ts = match last_frame_ts {
-                Some(prev) if raw_ts <= prev => HnsTimestamp(prev.as_hns() + 1),
+                Some(prev) if raw_ts.as_hns() < prev.as_hns().saturating_add(min_step) => {
+                    HnsTimestamp(now_ts.as_hns().max(prev.as_hns().saturating_add(min_step)))
+                }
                 _ => raw_ts,
             };
             last_frame_ts = Some(frame_ts);
@@ -985,7 +992,38 @@ fn capture_pipeline_loop(
                             if ring_armed {
                                 let mut guard = ring.lock().unwrap();
                                 for pkt in v_pkts {
+                                    perf_window_frames = perf_window_frames.saturating_add(1);
                                     guard.push_video(pkt);
+                                }
+                                if active_fps >= 120
+                                    && perf_window_start.elapsed() >= Duration::from_secs(5)
+                                {
+                                    let secs = perf_window_start.elapsed().as_secs_f64();
+                                    let actual_fps = f64::from(perf_window_frames) / secs.max(0.1);
+                                    perf_window_start = Instant::now();
+                                    perf_window_frames = 0;
+                                    if actual_fps < f64::from(active_fps) * 0.65 {
+                                        slow_windows += 1;
+                                        if slow_windows >= 2 && !warned_slow_gpu {
+                                            warned_slow_gpu = true;
+                                            let codec_name = match codec {
+                                                VideoCodec::H264 => "H.264",
+                                                VideoCodec::Hevc => "HEVC",
+                                            };
+                                            log_line(&format!(
+                                                "encoder throughput warning: actual_fps={actual_fps:.1} target={active_fps} codec={codec_name}"
+                                            ));
+                                            notifier.notify(
+                                                "ClipAsh — GPU al límite",
+                                                &format!(
+                                                    "Tu GPU rinde ~{actual_fps:.0} FPS en {codec_name} {active_fps} FPS (velocidad real protegida). Usa Códec 'Auto' o 60 FPS para fluidez máxima."
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                    } else {
+                                        slow_windows = 0;
+                                    }
                                 }
                             }
                         }

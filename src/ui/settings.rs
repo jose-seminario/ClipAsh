@@ -14,9 +14,9 @@ use std::sync::mpsc::Sender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, RoundRect, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
+    EndPaint, FillRect, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
     FW_SEMIBOLD, HBRUSH, HDC, HFONT, LOGPIXELSX, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
     TRANSPARENT,
@@ -69,6 +69,9 @@ const ID_CMB_CODEC: usize = 2006;
 const ID_EDT_VBITRATE: usize = 2007;
 const ID_CHK_MIC: usize = 2008;
 const ID_CHK_FREEZE: usize = 2009;
+const ID_LBL_MIC: usize = 2015;
+const ID_LBL_FREEZE: usize = 2016;
+const SS_NOTIFY_STYLE: u32 = 0x0100;
 const ID_EDT_OUTDIR: usize = 2010;
 const ID_BTN_BROWSE_DIR: usize = 2011;
 const ID_BTN_DUR_15: usize = 2012;
@@ -556,7 +559,7 @@ pub fn show_settings_window(
         s(120),
         ID_CMB_CODEC,
     );
-    combo_add(cmb_codec, "Auto (Recomendado)");
+    combo_add(cmb_codec, "Auto (Óptimo)");
     combo_add(cmb_codec, "H.264 High (AVC)");
     combo_add(cmb_codec, "HEVC (H.265)");
     combo_set_sel(
@@ -626,32 +629,55 @@ pub fn show_settings_window(
         ID_BTN_BROWSE_DIR,
     );
 
-    // Row 7 & 8: Checkboxes
+    // Row 7 & 8: Checkboxes (box-only control + clickable bright STATIC label so Windows
+    // visual styles NEVER paint black text on our dark-wine card background!)
     let chk_mic = create_ctrl(
         hwnd,
         w!("BUTTON"),
-        "Grabar micrófono en pista separada (48 kHz AAC-LC)",
+        "",
         (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
         s(32),
-        s(418),
-        s(516),
-        s(24),
+        s(420),
+        s(18),
+        s(20),
         ID_CHK_MIC,
     );
     set_checked(chk_mic, cfg.record_mic);
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "Grabar micrófono en pista separada (48 kHz AAC-LC)",
+        SS_NOTIFY_STYLE,
+        s(56),
+        s(420),
+        s(492),
+        s(22),
+        ID_LBL_MIC,
+    );
 
     let chk_freeze = create_ctrl(
         hwnd,
         w!("BUTTON"),
-        "Congelar búfer al hacer Alt+Tab / minimizar (0% GPU)",
+        "",
         (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
         s(32),
-        s(446),
-        s(516),
-        s(24),
+        s(448),
+        s(18),
+        s(20),
         ID_CHK_FREEZE,
     );
     set_checked(chk_freeze, cfg.freeze_on_occlusion);
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "Congelar búfer al hacer Alt+Tab / minimizar (0% GPU)",
+        SS_NOTIFY_STYLE,
+        s(56),
+        s(448),
+        s(492),
+        s(22),
+        ID_LBL_FREEZE,
+    );
 
     let lbl_tip = create_ctrl(
         hwnd,
@@ -1173,6 +1199,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     ID_CHK_MIC | ID_CHK_FREEZE => {
                         let _ = save_form_to_config(hwnd, st, true);
                     }
+                    ID_LBL_MIC => {
+                        let next = !is_checked(st.chk_mic);
+                        set_checked(st.chk_mic, next);
+                        let _ = save_form_to_config(hwnd, st, true);
+                    }
+                    ID_LBL_FREEZE => {
+                        let next = !is_checked(st.chk_freeze);
+                        set_checked(st.chk_freeze, next);
+                        let _ = save_form_to_config(hwnd, st, true);
+                    }
                     ID_CMB_MODE | ID_CMB_FPS | ID_CMB_QUALITY | ID_CMB_CODEC => {
                         if ((wparam.0 >> 16) & 0xFFFF) == 1 {
                             let _ = save_form_to_config(hwnd, st, true);
@@ -1504,21 +1540,36 @@ unsafe fn draw_pulsing_requirements_button(dis: &DRAWITEMSTRUCT, tick: u32, font
     let _ = DeleteObject(fill_brush.into());
     let _ = DeleteObject(border_pen.into());
 
+    // Paint a crisp glowing pulsing indicator dot via GDI Ellipse (avoids Unicode O fallback).
+    let h = (rc.bottom - rc.top).max(1);
+    let dot_d = (h / 4).clamp(7, 12);
+    let dot_x = rc.left + (h / 2).clamp(14, 24);
+    let dot_y = rc.top + (h - dot_d) / 2 + i32::from(pressed);
+    let dot_col = rgb(
+        255,
+        (170.0 + phase * 85.0) as u8,
+        (190.0 + phase * 65.0) as u8,
+    );
+    let dot_brush = CreateSolidBrush(dot_col);
+    let dot_pen = CreatePen(PS_SOLID, 1, dot_col);
+    let ob = SelectObject(hdc, dot_brush.into());
+    let op = SelectObject(hdc, dot_pen.into());
+    let _ = Ellipse(hdc, dot_x, dot_y, dot_x + dot_d, dot_y + dot_d);
+    let _ = SelectObject(hdc, ob);
+    let _ = SelectObject(hdc, op);
+    let _ = DeleteObject(dot_brush.into());
+    let _ = DeleteObject(dot_pen.into());
+
     let old_font = SelectObject(hdc, font.into());
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, rgb(255, 255, 255));
     let mut text_rc = RECT {
-        left: rc.left,
+        left: rc.left + dot_d + 8,
         top: rc.top + i32::from(pressed),
         right: rc.right,
         bottom: rc.bottom + i32::from(pressed),
     };
-    let label = if phase > 0.45 {
-        "● Requisitos"
-    } else {
-        "○ Requisitos"
-    };
-    let mut wide: Vec<u16> = label.encode_utf16().collect();
+    let mut wide: Vec<u16> = "Requisitos".encode_utf16().collect();
     let _ = DrawTextW(
         hdc,
         &mut wide,
