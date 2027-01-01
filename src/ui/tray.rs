@@ -1,11 +1,12 @@
 //! Native Win32 system tray icon (`Shell_NotifyIconW`) with context menu and on-demand Win32
 //! Settings & Control Panel.
 
-use super::settings::{show_requirements_window, show_settings_window};
+use super::settings::{show_requirements_window, show_settings_window, try_consume_hotkey_capture};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
@@ -102,6 +103,8 @@ pub fn run_tray_loop<R>(
     open_panel_on_start: bool,
     on_ready: impl FnOnce(TrayNotifier) -> R,
 ) -> windows::core::Result<R> {
+    // Initialize STA COM on the UI thread for modern `IFileOpenDialog` and `ShellExecuteW`.
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("ClipashTrayWindow");
 
@@ -164,6 +167,10 @@ pub fn run_tray_loop<R>(
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        let settings_hwnd = unsafe { (*ctx_ptr).settings_hwnd };
+        if try_consume_hotkey_capture(settings_hwnd, &msg) {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -185,6 +192,9 @@ pub fn run_tray_loop<R>(
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(ctx_ptr));
+        if com_ok {
+            CoUninitialize();
+        }
     }
     Ok(app_state)
 }

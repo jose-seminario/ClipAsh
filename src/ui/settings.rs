@@ -1,10 +1,12 @@
 //! Pure Win32 native Settings & Control Panel (`CreateWindowExW` + Common Controls v6)
-//! with a pulsing owner-drawn "Requisitos" button and live system diagnostics window.
+//! with interactive hotkey capture ("PRESIONA LA TECLA A ELEGIR"), native Windows 11 folder
+//! picker (`IFileOpenDialog`), "Los últimos ___ segundos" selector with quick presets, pulsing
+//! "Requisitos" button, and live PC diagnostics dialog.
 //!
 //! Zero external GUI crates (`egui`/`winit`/`wgpu`/Electron). Destroys its HWNDs on close so
 //! background recording consumes 0 extra RAM and 0% CPU while ClipAsh lives in the System Tray.
 
-use crate::config::{CaptureMode, Config, VideoCodecPref};
+use crate::config::{parse_hotkey, CaptureMode, Config, VideoCodecPref};
 use crate::diagnostics::{run_requirements_scan, CheckStatus};
 use crate::ui::tray::{open_folder, TrayCommand};
 use std::fs;
@@ -18,8 +20,16 @@ use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
     FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETSEL, ODS_SELECTED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsWindow, KillTimer, LoadCursorW, MessageBoxW,
@@ -27,14 +37,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
     BS_OWNERDRAW, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_READONLY,
-    GWLP_USERDATA, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_RESTORE, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_COPY, WM_DESTROY, WM_DRAWITEM, WM_SETFONT, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GWLP_USERDATA, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SW_RESTORE, SW_SHOW,
+    WM_CLOSE, WM_COMMAND, WM_COPY, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_SETFONT, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const ID_CMB_MODE: usize = 2001;
-const ID_EDT_HOTKEY: usize = 2002;
+const ID_BTN_PICK_HOTKEY: usize = 2002;
 const ID_EDT_DURATION: usize = 2003;
 const ID_CMB_FPS: usize = 2004;
 const ID_CMB_CODEC: usize = 2005;
@@ -42,6 +52,10 @@ const ID_EDT_VBITRATE: usize = 2006;
 const ID_CHK_MIC: usize = 2007;
 const ID_CHK_FREEZE: usize = 2008;
 const ID_EDT_OUTDIR: usize = 2009;
+const ID_BTN_BROWSE_DIR: usize = 2010;
+const ID_BTN_DUR_15: usize = 2011;
+const ID_BTN_DUR_30: usize = 2012;
+const ID_BTN_DUR_60: usize = 2013;
 
 const ID_BTN_SAVE_CLIP: usize = 2101;
 const ID_BTN_DISCORD: usize = 2102;
@@ -67,7 +81,9 @@ struct SettingsPanelState {
     font_regular: HFONT,
     font_bold: HFONT,
     cmb_mode: HWND,
-    edt_hotkey: HWND,
+    btn_hotkey: HWND,
+    current_hotkey: String,
+    capturing_hotkey: bool,
     edt_duration: HWND,
     cmb_fps: HWND,
     cmb_codec: HWND,
@@ -88,6 +104,83 @@ struct RequirementsDialogState {
     lbl_status: HWND,
     edt_report: HWND,
     scan_count: u32,
+}
+
+/// Intercepts key presses from the tray thread's message loop while the user is choosing a new
+/// hotkey ("PRESIONA LA TECLA A ELEGIR..."). Returns `true` if the message was consumed.
+pub fn try_consume_hotkey_capture(settings_hwnd: Option<HWND>, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
+        return false;
+    }
+    let Some(hwnd) = settings_hwnd else {
+        return false;
+    };
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsPanelState };
+    if ptr.is_null() {
+        return false;
+    }
+    let st = unsafe { &mut *ptr };
+    if !st.capturing_hotkey {
+        return false;
+    }
+
+    let vk = (msg.wParam.0 & 0xFFFF) as u16;
+
+    // Ignore bare modifier presses until the main key is struck.
+    if is_modifier_vk(vk) {
+        return true;
+    }
+
+    // Escape cancels capture and restores the previous hotkey.
+    if vk == VK_ESCAPE.0 {
+        st.capturing_hotkey = false;
+        set_window_text(
+            st.btn_hotkey,
+            &format_hotkey_button_label(&st.current_hotkey),
+        );
+        return true;
+    }
+
+    let down = |k: u16| (unsafe { GetKeyState(i32::from(k)) } as u16 & 0x8000) != 0;
+    let ctrl = down(VK_CONTROL.0);
+    let alt = down(VK_MENU.0);
+    let shift = down(VK_SHIFT.0);
+    let win = down(VK_LWIN.0) || down(VK_RWIN.0);
+
+    let Some(candidate) = format_captured_hotkey(vk, ctrl, alt, shift, win) else {
+        show_msg(
+            hwnd,
+            "ClipAsh — Tecla no soportada",
+            "Usa F1–F24, Numpad0–9, Insert, Home, End, Pause, PrintScreen, o una letra/número junto con Ctrl, Alt o Shift.",
+            true,
+        );
+        return true;
+    };
+
+    if let Err(err) = parse_hotkey(&candidate) {
+        show_msg(
+            hwnd,
+            "ClipAsh — Atajo requiere modificador",
+            &format!(
+                "\"{candidate}\" no se puede usar sola ({err}).\nCombínala con Ctrl, Alt o Shift, o presiona una tecla F1–F24 / Numpad."
+            ),
+            true,
+        );
+        return true;
+    }
+
+    st.capturing_hotkey = false;
+    st.current_hotkey = candidate.clone();
+    set_window_text(st.btn_hotkey, &format!("{candidate}  (Guardado ✓)"));
+
+    // Save immediately to config.toml so hot-reload registers the new hotkey right away.
+    persist_single_config_update(&st.config_path, |cfg| {
+        cfg.hotkey = candidate.clone();
+    });
+    true
 }
 
 /// Opens (or brings to front if already open) the native Win32 ClipAsh control & settings window.
@@ -138,8 +231,8 @@ pub fn show_settings_window(
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            504,
-            496,
+            528,
+            540,
             None,
             None,
             Some(hinst.into()),
@@ -159,8 +252,8 @@ pub fn show_settings_window(
         "ClipAsh · Instant Replay Ultra-Ligero (NVENC / WGC)",
         0,
         20,
-        16,
-        450,
+        14,
+        476,
         24,
         0,
     );
@@ -170,8 +263,8 @@ pub fn show_settings_window(
         "Cerrar esta ventana deja a ClipAsh activo en la bandeja del sistema (0% bloat).",
         0,
         20,
-        40,
-        450,
+        38,
+        476,
         18,
         0,
     );
@@ -183,8 +276,8 @@ pub fn show_settings_window(
         "Acciones rápidas",
         BS_GROUPBOX as u32,
         16,
-        66,
-        456,
+        64,
+        480,
         66,
         0,
     );
@@ -194,8 +287,8 @@ pub fn show_settings_window(
         "Guardar Clip Ahora",
         (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
         28,
-        88,
-        142,
+        86,
+        150,
         32,
         ID_BTN_SAVE_CLIP,
     );
@@ -204,9 +297,9 @@ pub fn show_settings_window(
         w!("BUTTON"),
         "Discord (<10 MB)",
         (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        178,
-        88,
-        136,
+        186,
+        86,
+        142,
         32,
         ID_BTN_DISCORD,
     );
@@ -215,9 +308,9 @@ pub fn show_settings_window(
         w!("BUTTON"),
         "Abrir Carpeta Clips",
         (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        322,
-        88,
-        138,
+        336,
+        86,
+        148,
         32,
         ID_BTN_OPEN_DIR,
     );
@@ -229,20 +322,21 @@ pub fn show_settings_window(
         "Configuración de grabación",
         BS_GROUPBOX as u32,
         16,
-        142,
-        456,
-        252,
+        140,
+        480,
+        298,
         0,
     );
 
+    // Row 1: Mode
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
         "Modo de captura:",
         0,
         30,
-        168,
-        175,
+        166,
+        165,
         22,
         0,
     );
@@ -251,9 +345,9 @@ pub fn show_settings_window(
         w!("COMBOBOX"),
         "",
         (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
-        215,
-        164,
-        242,
+        202,
+        162,
+        278,
         120,
         ID_CMB_MODE,
     );
@@ -267,27 +361,39 @@ pub fn show_settings_window(
     };
     combo_set_sel(cmb_mode, mode_idx);
 
+    // Row 2: Interactive Hotkey Capture Button
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Atajo global (Hotkey):",
+        "Tecla para guardar clip:",
         0,
         30,
         200,
-        175,
+        165,
         22,
         0,
     );
-    let edt_hotkey = create_edit(hwnd, &cfg.hotkey, false, 215, 197, 242, 24, ID_EDT_HOTKEY);
+    let btn_hotkey = create_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        &format_hotkey_button_label(&cfg.hotkey),
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
+        202,
+        195,
+        278,
+        28,
+        ID_BTN_PICK_HOTKEY,
+    );
 
+    // Row 3: "Los últimos ___ segundos" + quick preset buttons
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Duración del clip (5-120 s):",
+        "Grabar los últimos:",
         0,
         30,
-        232,
-        175,
+        236,
+        165,
         22,
         0,
     );
@@ -295,22 +401,77 @@ pub fn show_settings_window(
         hwnd,
         &cfg.clip_duration_secs.to_string(),
         true,
-        215,
-        229,
-        80,
+        202,
+        233,
+        62,
         24,
         ID_EDT_DURATION,
     );
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "segundos (5-120)",
+        0,
+        270,
+        236,
+        108,
+        22,
+        0,
+    );
+    let _ = create_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "15s",
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
+        382,
+        233,
+        32,
+        24,
+        ID_BTN_DUR_15,
+    );
+    let _ = create_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "30s",
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
+        416,
+        233,
+        32,
+        24,
+        ID_BTN_DUR_30,
+    );
+    let _ = create_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "60s",
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
+        450,
+        233,
+        30,
+        24,
+        ID_BTN_DUR_60,
+    );
 
-    let _ = create_ctrl(hwnd, w!("STATIC"), "FPS:", 0, 315, 232, 40, 22, 0);
+    // Row 4: FPS + Codec + Optional Manual Bitrate
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "Calidad (FPS / Códec):",
+        0,
+        30,
+        270,
+        165,
+        22,
+        0,
+    );
     let cmb_fps = create_ctrl(
         hwnd,
         w!("COMBOBOX"),
         "",
         (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
-        358,
-        229,
-        99,
+        202,
+        267,
+        78,
         120,
         ID_CMB_FPS,
     );
@@ -324,29 +485,18 @@ pub fn show_settings_window(
     };
     combo_set_sel(cmb_fps, fps_idx);
 
-    let _ = create_ctrl(
-        hwnd,
-        w!("STATIC"),
-        "Códec GPU + Bitrate:",
-        0,
-        30,
-        264,
-        175,
-        22,
-        0,
-    );
     let cmb_codec = create_ctrl(
         hwnd,
         w!("COMBOBOX"),
         "",
         (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0,
-        215,
-        261,
-        145,
+        286,
+        267,
+        118,
         120,
         ID_CMB_CODEC,
     );
-    combo_add(cmb_codec, "Auto (HEVC >=1440p)");
+    combo_add(cmb_codec, "Auto (HEVC)");
     combo_add(cmb_codec, "H.264 (AVC)");
     combo_add(cmb_codec, "HEVC (H.265)");
     let codec_idx = match cfg.video_codec {
@@ -360,17 +510,18 @@ pub fn show_settings_window(
         .video_bitrate_mbps
         .map(|v| v.to_string())
         .unwrap_or_default();
-    let edt_vbitrate = create_edit(hwnd, &vbit_str, true, 368, 261, 48, 24, ID_EDT_VBITRATE);
-    let _ = create_ctrl(hwnd, w!("STATIC"), "Mbps", 0, 420, 264, 38, 22, 0);
+    let edt_vbitrate = create_edit(hwnd, &vbit_str, true, 410, 267, 38, 24, ID_EDT_VBITRATE);
+    let _ = create_ctrl(hwnd, w!("STATIC"), "Mb", 0, 452, 270, 28, 22, 0);
 
+    // Row 5: Output Folder + Native Folder Picker Button ("Elegir...")
     let _ = create_ctrl(
         hwnd,
         w!("STATIC"),
-        "Carpeta de salida:",
+        "Dónde guardar clips:",
         0,
         30,
-        296,
-        175,
+        306,
+        165,
         22,
         0,
     );
@@ -378,21 +529,33 @@ pub fn show_settings_window(
         hwnd,
         &cfg.output_dir.to_string_lossy(),
         false,
-        215,
-        293,
-        242,
+        202,
+        303,
+        196,
         24,
         ID_EDT_OUTDIR,
     );
+    let _ = create_ctrl(
+        hwnd,
+        w!("BUTTON"),
+        "Elegir...",
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
+        404,
+        302,
+        76,
+        26,
+        ID_BTN_BROWSE_DIR,
+    );
 
+    // Row 6 & 7: Checkboxes
     let chk_mic = create_ctrl(
         hwnd,
         w!("BUTTON"),
         "Grabar micrófono en pista de audio separada (48 kHz AAC-LC)",
         (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
         30,
-        328,
-        425,
+        344,
+        450,
         22,
         ID_CHK_MIC,
     );
@@ -404,12 +567,24 @@ pub fn show_settings_window(
         "Congelar búfer al hacer Alt+Tab / minimizar juego (0% GPU)",
         (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
         30,
-        356,
-        425,
+        374,
+        450,
         22,
         ID_CHK_FREEZE,
     );
     set_checked(chk_freeze, cfg.freeze_on_occlusion);
+
+    let _ = create_ctrl(
+        hwnd,
+        w!("STATIC"),
+        "Tip: Bitrate vacío = automático (25 Mbps 1080p · 45 Mbps 1440p · 75 Mbps 4K).",
+        0,
+        30,
+        406,
+        450,
+        20,
+        0,
+    );
 
     // Bottom bar: pulsing "Requisitos" button + Save + Hide
     let btn_req = create_ctrl(
@@ -418,9 +593,9 @@ pub fn show_settings_window(
         "Requisitos",
         (BS_OWNERDRAW as u32) | WS_TABSTOP.0,
         16,
-        406,
-        134,
-        34,
+        450,
+        138,
+        36,
         ID_BTN_REQUIREMENTS,
     );
     let _ = create_ctrl(
@@ -428,10 +603,10 @@ pub fn show_settings_window(
         w!("BUTTON"),
         "Guardar Ajustes",
         (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0,
-        218,
-        406,
-        124,
-        34,
+        234,
+        450,
+        128,
+        36,
         ID_BTN_APPLY,
     );
     let _ = create_ctrl(
@@ -439,10 +614,10 @@ pub fn show_settings_window(
         w!("BUTTON"),
         "Ocultar en Bandeja",
         (BS_PUSHBUTTON as u32) | WS_TABSTOP.0,
-        350,
-        406,
-        122,
-        34,
+        370,
+        450,
+        126,
+        36,
         ID_BTN_HIDE,
     );
 
@@ -466,7 +641,9 @@ pub fn show_settings_window(
         font_regular,
         font_bold,
         cmb_mode,
-        edt_hotkey,
+        btn_hotkey,
+        current_hotkey: cfg.hotkey,
+        capturing_hotkey: false,
         edt_duration,
         cmb_fps,
         cmb_codec,
@@ -787,6 +964,30 @@ unsafe extern "system" fn settings_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 match id {
+                    ID_BTN_PICK_HOTKEY => {
+                        st.capturing_hotkey = !st.capturing_hotkey;
+                        if st.capturing_hotkey {
+                            set_window_text(st.btn_hotkey, "PRESIONA LA TECLA A ELEGIR... (Esc)");
+                            let _ = SetFocus(Some(st.btn_hotkey));
+                        } else {
+                            set_window_text(
+                                st.btn_hotkey,
+                                &format_hotkey_button_label(&st.current_hotkey),
+                            );
+                        }
+                    }
+                    ID_BTN_DUR_15 => set_window_text(st.edt_duration, "15"),
+                    ID_BTN_DUR_30 => set_window_text(st.edt_duration, "30"),
+                    ID_BTN_DUR_60 => set_window_text(st.edt_duration, "60"),
+                    ID_BTN_BROWSE_DIR => {
+                        if let Some(chosen) = pick_folder_dialog(hwnd) {
+                            let display = chosen.to_string_lossy().to_string();
+                            set_window_text(st.edt_outdir, &display);
+                            persist_single_config_update(&st.config_path, |cfg| {
+                                cfg.output_dir = chosen.clone();
+                            });
+                        }
+                    }
                     ID_BTN_SAVE_CLIP => {
                         let _ = st.tx.send(TrayCommand::SaveClip);
                     }
@@ -849,6 +1050,109 @@ unsafe extern "system" fn settings_wnd_proc(
     }
 }
 
+/// Opens the native modern Windows folder chooser (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
+    unsafe {
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetTitle(w!("Elegir carpeta donde se guardarán los clips"));
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let chosen = pwstr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        chosen
+    }
+}
+
+fn format_hotkey_button_label(hotkey: &str) -> String {
+    format!("{hotkey}  —  Cambiar tecla")
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        v if v == VK_CONTROL.0
+            || v == VK_LCONTROL.0
+            || v == VK_RCONTROL.0
+            || v == VK_SHIFT.0
+            || v == VK_LSHIFT.0
+            || v == VK_RSHIFT.0
+            || v == VK_MENU.0
+            || v == VK_LMENU.0
+            || v == VK_RMENU.0
+            || v == VK_LWIN.0
+            || v == VK_RWIN.0
+    )
+}
+
+/// Converts a captured Win32 virtual key + modifier state into a `config.toml` hotkey string.
+pub fn format_captured_hotkey(
+    vk: u16,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> Option<String> {
+    let key_name: String = if (0x70..=0x87).contains(&vk) {
+        format!("F{}", (vk - 0x70) + 1)
+    } else if (0x60..=0x69).contains(&vk) {
+        format!("Numpad{}", vk - 0x60)
+    } else if (b'A' as u16..=b'Z' as u16).contains(&vk) || (b'0' as u16..=b'9' as u16).contains(&vk)
+    {
+        ((vk as u8) as char).to_string()
+    } else {
+        match vk {
+            0x2D => "Insert".to_string(),
+            0x2E => "Delete".to_string(),
+            0x24 => "Home".to_string(),
+            0x23 => "End".to_string(),
+            0x21 => "PageUp".to_string(),
+            0x22 => "PageDown".to_string(),
+            0x13 => "Pause".to_string(),
+            0x2C => "PrintScreen".to_string(),
+            0x91 => "ScrollLock".to_string(),
+            _ => return None,
+        }
+    };
+
+    let mut parts = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    parts.push(&key_name);
+    Some(parts.join("+"))
+}
+
+fn persist_single_config_update(config_path: &PathBuf, mutate: impl FnOnce(&mut Config)) {
+    let mut cfg = fs::read_to_string(config_path)
+        .ok()
+        .and_then(|s| Config::from_toml_str(&s).ok())
+        .unwrap_or_default();
+    mutate(&mut cfg);
+    if cfg.validate().is_ok() {
+        if let Some(parent) = config_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(s) = toml::to_string_pretty(&cfg) {
+            let _ = fs::write(config_path, s);
+        }
+    }
+}
+
 /// Renders the smooth pulsing rounded "Requisitos" button using pure Win32 GDI (zero leaks).
 unsafe fn draw_pulsing_requirements_button(dis: &DRAWITEMSTRUCT, tick: u32, font: HFONT) {
     let hdc = dis.hDC;
@@ -865,7 +1169,6 @@ unsafe fn draw_pulsing_requirements_button(dis: &DRAWITEMSTRUCT, tick: u32, font
     let (r, g, b) = if pressed {
         (0_u8, 86_u8, 179_u8)
     } else {
-        // Pulses smoothly between deep electric blue (#0066CC) and bright cyan-blue (#19A0FF).
         let r = (0.0 + phase * 25.0) as u8;
         let g = (102.0 + phase * 62.0) as u8;
         let b = (204.0 + phase * 51.0) as u8;
@@ -877,7 +1180,6 @@ unsafe fn draw_pulsing_requirements_button(dis: &DRAWITEMSTRUCT, tick: u32, font
         255_u8,
     );
 
-    // Outer subtle pulsing glow ring (1 px inset when dim, full rect at peak).
     let inset = if phase > 0.5 && !pressed { 0 } else { 1 };
     let fill_brush = CreateSolidBrush(rgb(r, g, b));
     let border_pen = CreatePen(PS_SOLID, if phase > 0.5 { 2 } else { 1 }, rgb(br, bg, bb));
@@ -898,7 +1200,6 @@ unsafe fn draw_pulsing_requirements_button(dis: &DRAWITEMSTRUCT, tick: u32, font
     let _ = DeleteObject(fill_brush.into());
     let _ = DeleteObject(border_pen.into());
 
-    // Pulsing indicator dot + crisp white bold label.
     let old_font = SelectObject(hdc, font.into());
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, rgb(255, 255, 255));
@@ -952,7 +1253,7 @@ fn save_form_to_config(hwnd: HWND, st: &SettingsPanelState) {
         2 => CaptureMode::Paused,
         _ => CaptureMode::Auto,
     };
-    base.hotkey = read_window_text(st.edt_hotkey).trim().to_string();
+    base.hotkey = st.current_hotkey.clone();
 
     let dur_txt = read_window_text(st.edt_duration);
     match dur_txt.trim().parse::<u32>() {
@@ -1187,5 +1488,29 @@ fn read_window_text(hwnd: HWND) -> String {
         String::new()
     } else {
         String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_hotkeys_roundtrip_with_config_parser() {
+        let f9 = format_captured_hotkey(0x78, true, false, true, false).unwrap();
+        assert_eq!(f9, "Ctrl+Shift+F9");
+        assert!(parse_hotkey(&f9).is_ok());
+
+        let f10 = format_captured_hotkey(0x79, false, false, false, false).unwrap();
+        assert_eq!(f10, "F10");
+        assert!(parse_hotkey(&f10).is_ok());
+
+        let np5 = format_captured_hotkey(0x65, false, true, false, false).unwrap();
+        assert_eq!(np5, "Alt+Numpad5");
+        assert!(parse_hotkey(&np5).is_ok());
+
+        let key_c = format_captured_hotkey(u16::from(b'C'), true, false, false, false).unwrap();
+        assert_eq!(key_c, "Ctrl+C");
+        assert!(parse_hotkey(&key_c).is_ok());
     }
 }
