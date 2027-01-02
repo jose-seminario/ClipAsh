@@ -1,6 +1,7 @@
 //! Native Win32 system tray icon (`Shell_NotifyIconW`) with context menu and on-demand Win32
 //! Settings & Control Panel.
 
+use super::load_app_icon;
 use super::settings::{show_requirements_window, show_settings_window, try_consume_hotkey_capture};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -14,11 +15,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadIconW, PostMessageW,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsWindow, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, CW_USEDEFAULT, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    TranslateMessage, CW_USEDEFAULT, HICON, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -109,7 +110,7 @@ pub fn run_tray_loop<R>(
     let class_name = w!("ClipashTrayWindow");
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let icon: HICON = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+    let icon: HICON = load_app_icon(true);
 
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wnd_proc),

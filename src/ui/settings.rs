@@ -6,6 +6,7 @@
 
 use crate::config::{parse_hotkey, CaptureMode, Config, QualityPreset, VideoCodecPref};
 use crate::diagnostics::run_requirements_scan;
+use crate::ui::load_app_icon;
 use crate::ui::tray::{open_folder, TrayCommand};
 use std::ffi::c_void;
 use std::fs;
@@ -37,11 +38,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW,
     ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CBS_DROPDOWNLIST,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_NUMBER, ES_READONLY, GWLP_USERDATA, IDC_ARROW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN,
-    WM_PAINT, WM_SETFONT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_MULTILINE, ES_NUMBER, ES_READONLY, GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DRAWITEM, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 // --- Dark Wine / Burgundy Palette ---
@@ -243,6 +245,7 @@ pub fn show_settings_window(
     let wc = WNDCLASSW {
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: hinst.into(),
+        hIcon: load_app_icon(false),
         hCursor: cursor,
         lpszClassName: class_name,
         ..Default::default()
@@ -279,6 +282,7 @@ pub fn show_settings_window(
         return;
     };
     apply_dark_wine_titlebar(hwnd);
+    apply_window_icons(hwnd);
 
     let brush_bg = unsafe { CreateSolidBrush(BG_WINDOW) };
     let brush_card = unsafe { CreateSolidBrush(BG_CARD) };
@@ -804,6 +808,7 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
     let wc = WNDCLASSW {
         lpfnWndProc: Some(req_wnd_proc),
         hInstance: hinst.into(),
+        hIcon: load_app_icon(false),
         hCursor: cursor,
         lpszClassName: class_name,
         ..Default::default()
@@ -835,6 +840,7 @@ pub fn show_requirements_window(existing_hwnd: &mut Option<HWND>, output_dir: Pa
         return;
     };
     apply_dark_wine_titlebar(hwnd);
+    apply_window_icons(hwnd);
 
     let brush_bg = unsafe { CreateSolidBrush(BG_WINDOW) };
     let brush_input = unsafe { CreateSolidBrush(BG_CARD) };
@@ -1294,6 +1300,26 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Sets both large (taskbar/Alt+Tab) and small (titlebar) icons on a Win32 window.
+fn apply_window_icons(hwnd: HWND) {
+    let icon_big = load_app_icon(false);
+    let icon_small = load_app_icon(true);
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icon_big.0 as isize)),
+        );
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon_small.0 as isize)),
+        );
     }
 }
 
